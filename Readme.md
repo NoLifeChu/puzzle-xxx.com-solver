@@ -32,9 +32,10 @@
 15. 珍珠 2026/11/10
 16. 信号旗 2026/11/12
 17. 划斜线 2026/11/14
+18. 数方 2026/12/7
 
 ## ❌ 不会收录的谜题
-1. 数独：市面上已经有足够多更强大的求解器，如SE、[sudoku.coach](sudoku.coach)
+1. 数独：市面上已经有足够多更强大的求解器，如SE、[sudoku.coach](sudoku.coach/zh-cn)
 2. 拼单词：缺少词库，能拼的单词毫无规律
 
 ## 🗺️ 后续计划
@@ -81,6 +82,7 @@ Daily/Weekly/Monthly Challenges: (Early solvers do not yet have an automatic cra
 15. masyu
 16. shingoki
 17. slant
+18. shikaku
 
 ## ❌ Puzzles That Will Not Be Included
 1. Sudoku: There are already plenty of more powerful solvers available, such as SE and [sudoku.coach](sudoku.coach).
