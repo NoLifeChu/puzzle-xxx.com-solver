@@ -12,6 +12,7 @@
 每日/周/月挑战：（早期求解器暂未配置自动抓取器）
 1. 在`*求解器.py`中将抓取代码的网址替换成对应网址并运行，即可自动抓取谜题并给出完整解答！
 
+拉丁方阵谜题（异形数独、杀手数独、连续、不等式）还需下载 `latin_mode.py` 才可运行
 
 ## 🎯 已收录谜题
 
@@ -33,6 +34,10 @@
 16. 信号旗 2026/11/12
 17. 划斜线 2026/11/14
 18. 数方 2026/12/7
+19. 异形数独（含三明治） 2026/12/8
+20. 杀手数独 2026/12/8
+21. 不等式 2026/12/8
+22. 连续 2026/12/8
 
 ## ❌ 不会收录的谜题
 1. 数独：市面上已经有足够多更强大的求解器，如SE、[sudoku.coach](sudoku.coach/zh-cn)
@@ -63,6 +68,8 @@ Daily/Weekly/Monthly Challenges: (Early solvers do not yet have an automatic cra
 
 1. In `*求解器.py`, replace the URL of the crawling code with the corresponding URL and run the program. The program will automatically crawl the puzzle and provide a complete solution!
 
+To run Latin square puzzles (including variants sudoku, killer sudoku, futoshiki, and renzoku), you must also download the `latin_mode.py` file.
+
 ## 🎯 Included Puzzles
 
 1. mosaic
@@ -83,6 +90,10 @@ Daily/Weekly/Monthly Challenges: (Early solvers do not yet have an automatic cra
 16. shingoki
 17. slant
 18. shikaku
+19. variant sudoku (including sandwich)
+20. killer sudoku
+21. futoshiki
+22. renzoku
 
 ## ❌ Puzzles That Will Not Be Included
 1. Sudoku: There are already plenty of more powerful solvers available, such as SE and [sudoku.coach](sudoku.coach).
