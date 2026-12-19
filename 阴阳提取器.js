@@ -1,44 +1,79 @@
 (function() {
-    // 1. 抓取所有棋盘格子 (包含已给黑白子与空位)
-    let cells = Array.from(document.querySelectorAll('.task-cell, .cell.selectable'));
-    if (!cells.length) {
-        cells = Array.from(document.querySelectorAll('.cell'));
+    let paperEl = document.querySelector('.pz-l-paper');
+    if (!paperEl) {
+        console.error("未找到新版阴阳 SVG 图层！");
+        return;
     }
-    
-    // 2. 物理坐标排序 (先按 top 聚类，再按 left 排序)
-    cells.sort((a, b) => {
-        let topDiff = a.offsetTop - b.offsetTop;
-        if (Math.abs(topDiff) > 5) return topDiff;
-        return a.offsetLeft - b.offsetLeft;
+
+    function getPathStrings(selector) {
+        let res = [];
+        document.querySelectorAll(selector).forEach(el => {
+            if (el.tagName.toLowerCase() === 'path') {
+                res.push(el.getAttribute('d') || '');
+            } else {
+                el.querySelectorAll('path').forEach(p => res.push(p.getAttribute('d') || ''));
+            }
+        });
+        return res;
+    }
+
+    // 兼容 "M x y h w a r..." 小圆角点 与 "M x y a r..." 纯圆
+    function parseDots(selector) {
+        let res = [];
+        getPathStrings(selector).forEach(d => {
+            d.split(/(?=[Mm])/).forEach(sp => {
+                let m1 = /^[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*h\s*([\d.-]+)\s*a\s*([\d.-]+)/.exec(sp);
+                if (m1) {
+                    res.push({ cx: parseFloat(m1[1]) + parseFloat(m1[3]) / 2, cy: parseFloat(m1[2]) + parseFloat(m1[4]) });
+                    return;
+                }
+                let m2 = /^[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*a\s*([\d.-]+)/.exec(sp);
+                if (m2) {
+                    res.push({ cx: parseFloat(m2[1]) + parseFloat(m2[3]), cy: parseFloat(m2[2]) });
+                }
+            });
+        });
+        return res;
+    }
+
+    let blackDots = parseDots('.pz-l-marks .pz-s-yy-dot-b');
+    let whiteDots = parseDots('.pz-l-marks .pz-s-yy-dot-wg');
+    let allDots = blackDots.concat(whiteDots);
+
+    function calcStep(coords) {
+        let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+        let diffs = [];
+        for (let i = 1; i < sorted.length; i++) {
+            if (sorted[i] - sorted[i - 1] > 8) diffs.push(sorted[i] - sorted[i - 1]);
+        }
+        if (!diffs.length) return 0;
+        let minD = Math.min(...diffs);
+        for (let k = 1; k <= 30; k++) {
+            let cand = minD / k;
+            if (cand < 15) break;
+            if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
+        }
+        return minD;
+    }
+
+    let step = calcStep(allDots.map(c => c.cx)) || calcStep(allDots.map(c => c.cy));
+    let bbox = paperEl.getBBox();
+    let width = Math.round(bbox.width / step);
+    let height = Math.round(bbox.height / step);
+    let originX = bbox.x + (bbox.width - width * step) / 2;
+    let originY = bbox.y + (bbox.height - height * step) / 2;
+
+    let grid = Array.from({length: height}, () => Array(width).fill(-1));
+    blackDots.forEach(({cx, cy}) => {
+        let c = Math.floor((cx - originX) / step), r = Math.floor((cy - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = 1;
+    });
+    whiteDots.forEach(({cx, cy}) => {
+        let c = Math.floor((cx - originX) / step), r = Math.floor((cy - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = 0;
     });
 
-    let total = cells.length;
-    let size = Math.round(Math.sqrt(total));
-
-    // 3. 构造 2D 矩阵 (0: 白子, 1: 黑子, None: 空白待填)
-    let grid = [];
-    for (let r = 0; r < size; r++) {
-        let row = [];
-        for (let c = 0; c < size; c++) {
-            let el = cells[r * size + c];
-            if (el.classList.contains('cell-0')) {
-                row.push(0); // 白子
-            } else if (el.classList.contains('cell-1')) {
-                row.push(1); // 黑子
-            } else {
-                row.push(null); // 空白
-            }
-        }
-        grid.push(row);
-    }
-
-    // 4. 组装 Python 格式并复制到剪贴板
-    let pyCode = `size = ${size}\n` +
-                 `grid = ${JSON.stringify(grid).replace(/null/g, "-1")}`;
-
+    let pyCode = `size = ${width}\ngrid = ${JSON.stringify(grid)}`;
     copy(pyCode);
-
-    console.log(`%c✔ 阴阳数据提取成功！尺寸: ${size}x${size}`, "color: green; font-size: 14px; font-weight: bold;");
-    console.log("前2行预览:", grid.slice(0, 2));
-    console.log("数据已自动复制到剪贴板，直接在 Python 里 Ctrl+V！");
+    console.log(`%c✔ 新版阴阳提取成功！尺寸: ${width}x${height} | 黑:${blackDots.length} 白:${whiteDots.length}`, "color: green; font-weight: bold;");
 })();

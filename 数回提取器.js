@@ -1,57 +1,52 @@
 (function() {
-    // 1. 抓取所有数回数字格
-    let cells = Array.from(document.querySelectorAll('.loop-task-cell'));
-    if (!cells.length) {
-        console.error("未找到 .loop-task-cell 元素，请确认处于游戏主界面！");
+    let paperEl = document.querySelector('.pz-l-paper');
+    let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
+
+    if (!paperEl || !textEls.length) {
+        console.error("未找到新版数回 SVG 图层！");
         return;
     }
 
-    // 2. 按照物理像素坐标聚类成行 (5px 容差防抖动)
-    cells.sort((a, b) => a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft);
+    let items = textEls.map(t => ({
+        x: parseFloat(t.getAttribute('x')),
+        y: parseFloat(t.getAttribute('y')),
+        num: parseInt(t.textContent.trim(), 10)
+    })).filter(it => !isNaN(it.x) && !isNaN(it.y) && !isNaN(it.num));
 
-    let rowsMap = new Map();
-    cells.forEach(c => {
-        let top = c.offsetTop;
-        let foundKey = null;
-        for (let k of rowsMap.keys()) {
-            if (Math.abs(k - top) < 5) {
-                foundKey = k;
-                break;
-            }
+    function calcStep(coords) {
+        let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+        let diffs = [];
+        for (let i = 1; i < sorted.length; i++) {
+            if (sorted[i] - sorted[i - 1] > 5) diffs.push(sorted[i] - sorted[i - 1]);
         }
-        if (foundKey === null) {
-            foundKey = top;
-            rowsMap.set(foundKey, []);
+        if (!diffs.length) return 0;
+        let minD = Math.min(...diffs);
+        for (let k = 1; k <= 20; k++) {
+            let cand = minD / k;
+            if (cand < 8) break;
+            if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
         }
-        rowsMap.get(foundKey).push(c);
-    });
-
-    let sortedRowTops = Array.from(rowsMap.keys()).sort((a, b) => a - b);
-    let height = sortedRowTops.length;
-    let width = rowsMap.get(sortedRowTops[0]).length;
-
-    // 3. 构建长方形二维矩阵 (0~3 存为整数，空格存为 None)
-    let target = [];
-    for (let topKey of sortedRowTops) {
-        let rowCells = rowsMap.get(topKey);
-        rowCells.sort((a, b) => a.offsetLeft - b.offsetLeft);
-
-        let rowData = [];
-        for (let c of rowCells) {
-            let txt = c.innerText.trim();
-            rowData.push(txt !== "" && !isNaN(txt) ? parseInt(txt) : null);
-        }
-        target.push(rowData);
+        return minD;
     }
 
-    // 4. 组装 Python 代码并复制到剪贴板
+    let step = calcStep(items.map(it => it.x)) || calcStep(items.map(it => it.y));
+    let bbox = paperEl.getBBox();
+    let width = Math.round(bbox.width / step);
+    let height = Math.round(bbox.height / step);
+    let originX = bbox.x + (bbox.width - width * step) / 2;
+    let originY = bbox.y + (bbox.height - height * step) / 2;
+
+    let target = Array.from({length: height}, () => Array(width).fill(null));
+    items.forEach(({x, y, num}) => {
+        let c = Math.floor((x - originX) / step);
+        let r = Math.floor((y - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) target[r][c] = num;
+    });
+
     let pyCode = `width = ${width}\n` +
                  `height = ${height}\n` +
                  `target = ${JSON.stringify(target).replace(/null/g, "None")}`;
 
     copy(pyCode);
-
-    console.log(`%c✔ 数回数据抓取成功！尺寸: 宽 ${width} x 高 ${height}`, "color: green; font-size: 14px; font-weight: bold;");
-    console.log("前两行预览:", target.slice(0, 2));
-    console.log("已复制到剪贴板，直接在 Python 里 Ctrl+V！");
+    console.log(`%c✔ 新版数回提取成功！尺寸: ${width}x${height} | 提取了 ${items.length} 个线索`, "color: green; font-weight: bold;");
 })();

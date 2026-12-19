@@ -4,129 +4,114 @@ import math
 
 def fetch_star_battle(url="https://www.puzzle-star-battle.com/"):
     """
-    抓取星之战题目，返回 (size, stars, regions)
-    - size: 棋盘边长 N
-    - stars: 每行/列/区要求的星星数量 (1, 2, 3, 4)
-    - regions: N x N 的二维列表，每个格子的值为区域编号 (0 到 N-1)
+    新版星之战无头抓取器（适配 pz-board SVG 引擎）
+    返回 (size, stars, regions)
     """
-    print(f"正在后台启动无头浏览器抓取星之战题目: {url} ...")
+    print(f"正在后台抓取星之战: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
         page.goto(url)
 
-        page.wait_for_selector('div[tabindex="-1"].cell.selectable')
+        # 等待新版 SVG 边界图层渲染完成
+        page.wait_for_selector(".pz-l-edge-given path")
 
         data = page.evaluate("""() => {
-            let cells = Array.from(document.querySelectorAll('div[tabindex="-1"]')).filter(c => 
-                c.classList.contains('cell') && c.classList.contains('selectable')
-            );
-            cells.sort((a, b) => a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft);
+            let paperEl = document.querySelector('.pz-l-paper');
+            let edgeEl = document.querySelector('.pz-l-edge-given');
 
-            let rowsMap = new Map();
-            cells.forEach(c => {
-                let top = c.offsetTop;
-                let foundKey = null;
-                for (let k of rowsMap.keys()) {
-                    if (Math.abs(k - top) < 5) { foundKey = k; break; }
+            let edgePath = Array.from(edgeEl.querySelectorAll('path')).map(p => p.getAttribute('d') || '').join(' ');
+            let regEdge = /[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*([hvHV])\\s*([\\d.-]+)/g;
+            let segments = [];
+            let minLen = Infinity;
+            let m;
+
+            while ((m = regEdge.exec(edgePath)) !== null) {
+                let x = parseFloat(m[1]), y = parseFloat(m[2]), cmd = m[3].toLowerCase(), len = parseFloat(m[4]);
+                segments.push({ x, y, cmd, len });
+                if (Math.abs(len) > 1 && Math.abs(len) < minLen) {
+                    minLen = Math.abs(len);
                 }
-                if (foundKey === null) { foundKey = top; rowsMap.set(foundKey, []); }
-                rowsMap.get(foundKey).push(c);
+            }
+
+            let step = minLen;
+            if (!isFinite(step) || step <= 0) {
+                let xs = Array.from(document.querySelectorAll('.pz-l-labels text'))
+                    .map(t => parseFloat(t.getAttribute('x'))).filter(v => !isNaN(v)).sort((a, b) => a - b);
+                for (let i = 1; i < xs.length; i++) {
+                    if (xs[i] - xs[i - 1] > 10) { step = xs[i] - xs[i - 1]; break; }
+                }
+            }
+
+            let bbox = paperEl.getBBox();
+            let width = Math.round(bbox.width / step);
+            let height = Math.round(bbox.height / step);
+            let originX = bbox.x + (bbox.width - width * step) / 2;
+            let originY = bbox.y + (bbox.height - height * step) / 2;
+
+            let hWall = Array.from({length: height + 1}, () => Array(width).fill(false));
+            let vWall = Array.from({length: height}, () => Array(width + 1).fill(false));
+
+            segments.forEach(({ x, y, cmd, len }) => {
+                let c0 = Math.round((x - originX) / step);
+                let r0 = Math.round((y - originY) / step);
+                let cnt = Math.round(Math.abs(len) / step);
+                let dir = len >= 0 ? 1 : -1;
+
+                if (cmd === 'h') {
+                    for (let k = 0; k < cnt; k++) {
+                        let cc = dir > 0 ? c0 + k : c0 - 1 - k;
+                        if (r0 >= 0 && r0 <= height && cc >= 0 && cc < width) hWall[r0][cc] = true;
+                    }
+                } else if (cmd === 'v') {
+                    for (let k = 0; k < cnt; k++) {
+                        let rr = dir > 0 ? r0 + k : r0 - 1 - k;
+                        if (rr >= 0 && rr < height && c0 >= 0 && c0 <= width) vWall[rr][c0] = true;
+                    }
+                }
             });
 
-            let sortedRowTops = Array.from(rowsMap.keys()).sort((a, b) => a - b);
-            let height = sortedRowTops.length;
-            let width = rowsMap.get(sortedRowTops[0]).length;
-
-            let gridElements = [];
-            for (let topKey of sortedRowTops) {
-                let rowCells = rowsMap.get(topKey);
-                rowCells.sort((a, b) => a.offsetLeft - b.offsetLeft);
-                gridElements.push(rowCells);
-            }
-
-            function getColor(el) {
-                for (let cls of el.classList) {
-                    if (cls.startsWith('color-')) return cls;
-                }
-                return '';
-            }
-
-            function hasBorderRight(el) { return el.classList.contains('br'); }
-            function hasBorderLeft(el) { return el.classList.contains('bl'); }
-            function hasBorderBottom(el) { return el.classList.contains('bb'); }
-            function hasBorderTop(el) { return el.classList.contains('bt'); }
-
-            let regionMatrix = Array.from({length: height}, () => Array(width).fill(-1));
-            let currentRegionId = 0;
+            let regions = Array.from({length: height}, () => Array(width).fill(-1));
+            let regionId = 0;
 
             for (let r = 0; r < height; r++) {
                 for (let c = 0; c < width; c++) {
-                    if (regionMatrix[r][c] !== -1) continue;
-
+                    if (regions[r][c] !== -1) continue;
                     let queue = [[r, c]];
-                    let targetColor = getColor(gridElements[r][c]);
-                    regionMatrix[r][c] = currentRegionId;
+                    regions[r][c] = regionId;
 
                     while (queue.length > 0) {
                         let [cr, cc] = queue.shift();
-                        let currEl = gridElements[cr][cc];
-
-                        if (cr + 1 < height && regionMatrix[cr + 1][cc] === -1) {
-                            let nextEl = gridElements[cr + 1][cc];
-                            if (!hasBorderBottom(currEl) && !hasBorderTop(nextEl) && getColor(nextEl) === targetColor) {
-                                regionMatrix[cr + 1][cc] = currentRegionId;
-                                queue.push([cr + 1, cc]);
-                            }
+                        if (cr + 1 < height && regions[cr + 1][cc] === -1 && !hWall[cr + 1][cc]) {
+                            regions[cr + 1][cc] = regionId; queue.push([cr + 1, cc]);
                         }
-                        if (cr - 1 >= 0 && regionMatrix[cr - 1][cc] === -1) {
-                            let nextEl = gridElements[cr - 1][cc];
-                            if (!hasBorderTop(currEl) && !hasBorderBottom(nextEl) && getColor(nextEl) === targetColor) {
-                                regionMatrix[cr - 1][cc] = currentRegionId;
-                                queue.push([cr - 1, cc]);
-                            }
+                        if (cr - 1 >= 0 && regions[cr - 1][cc] === -1 && !hWall[cr][cc]) {
+                            regions[cr - 1][cc] = regionId; queue.push([cr - 1, cc]);
                         }
-                        if (cc + 1 < width && regionMatrix[cr][cc + 1] === -1) {
-                            let nextEl = gridElements[cr][cc + 1];
-                            if (!hasBorderRight(currEl) && !hasBorderLeft(nextEl) && getColor(nextEl) === targetColor) {
-                                regionMatrix[cr][cc + 1] = currentRegionId;
-                                queue.push([cr, cc + 1]);
-                            }
+                        if (cc + 1 < width && regions[cr][cc + 1] === -1 && !vWall[cr][cc + 1]) {
+                            regions[cr][cc + 1] = regionId; queue.push([cr, cc + 1]);
                         }
-                        if (cc - 1 >= 0 && regionMatrix[cr][cc - 1] === -1) {
-                            let nextEl = gridElements[cr][cc - 1];
-                            if (!hasBorderLeft(currEl) && !hasBorderRight(nextEl) && getColor(nextEl) === targetColor) {
-                                regionMatrix[cr][cc - 1] = currentRegionId;
-                                queue.push([cr, cc - 1]);
-                            }
+                        if (cc - 1 >= 0 && regions[cr][cc - 1] === -1 && !vWall[cr][cc]) {
+                            regions[cr][cc - 1] = regionId; queue.push([cr, cc - 1]);
                         }
                     }
-                    currentRegionId++;
+                    regionId++;
                 }
             }
 
             let stars = 2;
             let infoEl = document.querySelector('.puzzleInfo');
             if (infoEl) {
-                let text = infoEl.innerText.trim();
-                // 核心正则：精准匹配紧挨着黑五角星的数字，如 "4★"
-                let starMatch = text.match(/(\d+)\s*★/);
-                if (starMatch) {
-                    stars = parseInt(starMatch[1]);
-                } else {
-                    // 英文版兜底正则：匹配 "4 stars" 或 "4 star"
-                    let engMatch = text.match(/(\d+)\s*star/i);
-                    if (engMatch) stars = parseInt(engMatch[1]);
-                }
+                let starMatch = infoEl.innerText.match(/(\\d+)\\s*★|(\\d+)\\s*star/i);
+                if (starMatch) stars = parseInt(starMatch[1] || starMatch[2], 10);
             }
-            let pageText = document.title + " " + document.body.innerText.slice(0, 500);
 
-            return { size: width, stars: stars, regions: regionMatrix };
+            return { size: width, stars: stars, regions: regions };
         }""")
 
         browser.close()
-        print(f"✔ 星之战抓取成功！边长 {data['size']}x{data['size']}")
-        return data["size"],data["stars"], data["regions"]
+        print(f"✔ 抓取成功！尺寸: {data['size']}x{data['size']} | {data['stars']}★")
+        return data["size"], data["stars"], data["regions"]
 
 def show_star_battle(regions, grid):
     """
@@ -339,16 +324,50 @@ size = 17
 stars = 4
 regions = [[0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1],[0,0,0,0,0,0,2,0,3,3,3,3,3,1,1,4,1],[5,5,5,5,5,2,2,2,3,2,3,1,1,1,4,4,1],[5,6,5,2,2,2,2,2,2,2,3,3,3,1,4,4,4],[5,6,2,2,2,2,2,2,2,2,7,7,1,1,4,4,4],[5,6,6,2,2,2,2,2,2,2,7,7,1,1,4,4,4],[8,6,6,6,2,6,2,6,2,7,7,7,1,1,4,4,4],[8,8,8,6,6,6,6,6,2,7,7,7,7,7,4,4,4],[9,9,8,8,8,8,8,10,11,7,7,7,12,7,7,4,4],[9,9,8,10,8,10,10,10,11,11,11,7,12,12,13,13,13],[9,9,9,10,10,10,10,11,11,14,11,14,14,12,12,13,13],[9,9,15,15,10,10,11,11,10,14,14,14,13,12,13,13,13],[9,9,9,15,9,10,10,10,10,10,10,14,13,12,12,12,13],[9,15,15,15,9,10,10,10,10,14,14,14,13,13,13,13,13],[9,9,9,15,9,9,10,16,16,14,16,14,13,13,13,13,13],[9,9,9,15,9,9,16,16,16,16,16,16,16,13,13,13,13],[9,9,9,9,9,9,9,9,16,16,16,16,16,16,13,13,13]]
 
-#困难的谜题
+#中等的谜题
 size = 17
 stars = 4
 regions = [[0,1,1,1,1,1,1,1,1,2,2,2,2,2,3,3,3],[0,1,1,1,1,1,1,1,4,4,4,5,5,2,3,3,3],[0,0,0,1,4,4,4,4,4,4,4,5,5,2,3,3,3],[0,0,0,0,4,4,6,4,4,4,5,5,5,2,3,3,3],[0,0,0,0,4,4,6,4,4,4,4,5,7,7,7,7,3],[0,0,0,0,6,6,6,4,4,5,5,5,7,7,7,7,3],[0,0,8,0,0,0,6,6,6,5,5,5,7,7,7,3,3],[8,0,8,0,0,0,9,9,5,5,5,5,7,7,7,3,3],[8,8,8,8,8,8,9,10,10,5,5,5,5,7,3,3,3],[11,11,9,9,9,9,9,9,10,5,5,5,5,5,12,3,12],[11,9,9,9,9,9,9,10,10,10,10,13,13,13,12,12,12],[11,11,9,9,9,9,9,9,14,14,10,15,13,13,13,12,12],[11,9,9,9,9,9,9,14,14,10,10,15,13,13,13,13,12],[11,11,9,9,9,9,9,14,14,14,15,15,15,13,13,13,12],[11,9,9,9,16,16,16,14,15,15,15,14,13,13,13,13,13],[11,9,16,9,16,14,14,14,14,14,14,14,13,13,13,13,13],[16,16,16,16,16,14,14,14,14,14,14,14,14,13,13,13,13]]
 
-#极难的谜题
+#较难的谜题
 size = 17
 stars = 4
 regions = [[0,0,0,0,0,1,1,1,1,1,2,2,2,3,3,3,3],[0,0,0,0,4,1,1,2,2,2,2,2,2,2,2,3,3],[0,0,0,0,4,1,1,2,1,1,2,2,2,2,2,2,3],[0,0,0,4,4,1,1,1,1,5,5,2,2,2,2,3,3],[0,0,0,4,1,1,1,5,5,5,5,6,6,6,2,2,3],[7,0,7,4,4,4,1,5,5,5,5,6,8,8,2,2,3],[7,7,7,7,7,5,5,5,5,5,5,6,8,8,8,8,8],[7,7,7,7,7,9,9,9,9,5,9,6,10,10,10,8,8],[7,7,7,7,7,9,11,11,9,9,9,6,10,10,10,10,8],[7,7,7,7,7,9,11,12,12,9,9,6,6,6,10,10,8],[7,7,7,7,7,9,11,11,12,12,9,9,6,6,10,10,10],[13,7,11,7,11,9,9,11,14,12,12,12,12,6,10,10,10],[13,7,11,11,11,11,11,11,14,15,15,15,12,10,10,10,10],[13,13,13,11,16,16,11,11,14,15,15,15,12,12,10,10,10],[13,13,16,16,16,16,16,16,14,15,15,15,15,12,12,12,10],[13,13,16,16,16,16,16,14,14,15,15,15,12,12,10,10,10],[13,16,16,16,16,16,14,14,14,15,15,15,15,15,15,15,10]]
 
+#难炸了，根本无法解决的谜题
+size = 17
+stars = 4
+regions = [[0,0,0,1,1,1,1,1,2,2,2,2,2,2,3,3,3],[0,1,1,1,1,1,1,2,2,4,2,4,3,3,3,3,3],[0,1,1,1,1,1,2,2,2,4,4,4,5,5,3,3,3],[0,0,1,6,1,1,2,2,4,4,4,4,4,5,3,3,3],[0,6,6,6,6,1,2,4,4,4,4,4,4,5,5,5,3],[0,6,7,7,2,2,2,7,4,4,4,8,4,5,5,5,9],[0,6,7,7,7,7,7,7,7,8,8,8,8,5,5,5,9],[0,6,6,6,7,7,7,7,7,8,8,8,8,5,9,9,9],[10,10,6,6,6,6,6,7,8,8,8,8,8,9,9,9,9],[10,11,6,11,11,12,12,12,8,8,8,8,13,13,9,9,9],[10,11,11,11,11,12,12,12,12,8,8,8,13,13,13,9,9],[10,10,11,11,11,11,12,12,8,8,14,13,13,13,13,9,9],[10,11,11,11,11,11,12,12,8,12,14,13,13,13,13,15,9],[10,10,16,11,11,11,16,12,12,12,14,13,13,15,15,15,9],[10,10,16,16,11,16,16,16,16,14,14,14,15,15,15,15,15],[10,10,16,16,16,16,16,16,16,14,14,14,15,15,15,15,15],[10,10,16,16,16,16,16,14,14,14,14,14,14,15,15,15,15]]
+
+#目前还无法解决，但可以通过升级做到这一点，等待日后重制版
+size = 17
+stars = 4
+regions = [[0,0,0,1,1,1,1,1,1,2,2,2,2,2,2,2,2],[0,3,0,0,0,1,1,1,1,1,2,2,2,2,2,4,2],[0,3,3,3,3,1,1,1,1,1,2,2,4,4,4,4,4],[0,3,3,3,3,1,1,1,1,1,1,1,1,1,1,5,4],[3,3,3,3,3,6,6,6,1,1,1,7,1,5,1,5,4],[3,3,3,3,3,6,1,1,1,1,8,7,1,5,5,5,4],[3,3,6,6,6,6,1,9,8,8,8,7,7,7,5,10,4],[6,6,6,11,11,9,9,9,8,8,8,8,8,7,5,10,4],[6,11,11,11,12,12,12,9,9,8,8,8,7,7,5,10,10],[6,11,11,11,12,12,12,12,9,8,8,8,7,10,10,10,10],[11,11,11,11,12,12,12,12,9,8,13,13,7,10,10,10,10],[11,11,11,11,12,12,12,8,8,8,13,13,7,10,10,10,10],[11,11,11,12,12,8,8,8,8,8,8,13,7,13,10,10,10],[11,14,11,14,12,15,8,8,8,8,8,13,13,13,16,16,16],[11,14,11,14,12,15,8,15,8,13,13,13,13,13,16,16,16],[14,14,14,14,12,15,8,15,13,13,13,13,13,13,16,16,16],[14,15,15,15,15,15,15,15,13,13,13,13,13,16,16,16,16]]
+
+#另一个可以通过升级解出的题，等待日后重制版
+size = 17
+stars = 4
+regions = [[0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,3,3],[0,0,0,0,1,4,5,1,1,5,1,1,2,2,2,2,3],[0,0,0,1,1,4,5,5,5,5,6,6,2,3,3,2,3],[0,7,0,1,1,4,5,5,5,5,5,6,2,2,3,3,3],[7,7,1,1,4,4,5,5,5,6,5,6,8,2,3,3,8],[7,7,4,4,4,4,5,5,5,6,6,6,8,8,3,8,8],[7,7,7,4,4,4,4,9,8,8,8,6,8,3,3,3,8],[7,7,7,7,4,4,4,9,8,8,8,8,8,8,8,8,8],[7,7,7,7,4,4,4,9,8,8,8,8,10,10,11,11,11],[12,12,7,7,4,9,9,9,9,8,8,10,10,10,13,13,11],[12,12,12,12,9,9,9,8,8,8,8,8,10,10,13,11,11],[12,12,12,14,14,14,9,9,8,8,8,10,10,10,13,11,11],[12,12,12,12,12,14,14,14,8,8,8,10,10,10,13,13,11],[12,12,12,15,12,14,15,14,8,16,10,10,10,10,13,11,11],[12,12,12,15,15,15,15,8,8,16,10,10,10,10,13,13,13],[12,12,12,12,15,8,15,8,16,16,16,10,10,10,10,10,13],[12,12,15,15,15,8,8,8,8,8,16,16,16,10,10,10,13]]
+
+#一个看起来很难的谜题
+size = 17
+stars = 4
+regions = [[0,0,0,0,0,1,1,1,2,2,2,2,3,3,3,3,3],[0,0,0,4,4,4,4,1,1,2,2,2,2,2,3,3,3],[0,0,5,5,5,5,4,1,1,1,2,1,2,2,3,3,3],[0,0,5,4,4,4,4,4,4,1,1,1,1,2,3,3,3],[0,5,5,5,5,4,4,4,4,4,4,1,2,2,2,3,3],[0,5,5,4,4,4,4,4,4,4,4,6,6,2,3,3,3],[0,7,5,7,4,6,6,4,4,6,6,6,8,2,3,3,3],[7,7,7,7,7,9,6,6,6,6,8,8,8,10,10,10,3],[11,11,7,11,7,9,6,9,9,8,8,8,8,8,10,10,10],[11,11,11,11,11,9,9,9,9,8,8,8,8,12,10,12,10],[11,11,11,11,11,11,13,9,9,9,9,9,8,12,12,12,12],[11,11,11,11,11,11,13,9,9,9,9,9,8,14,14,12,12],[11,11,15,15,11,13,13,13,9,9,9,8,8,8,14,12,12],[11,11,15,15,15,15,15,13,13,9,9,8,8,8,14,12,12],[11,15,15,15,15,15,16,16,13,9,9,8,8,14,14,12,12],[15,15,15,15,15,15,16,13,13,9,14,14,14,14,12,12,12],[15,15,15,16,16,16,16,16,16,9,9,9,12,12,12,12,12]]
+
+#又一个解不出的谜题
+size = 17
+stars = 4
+regions = [[0,0,0,0,0,0,0,0,0,0,1,2,2,2,2,2,2],[3,3,3,0,0,0,0,0,0,1,1,4,4,2,2,2,2],[3,5,5,5,5,0,1,1,1,1,4,4,4,4,2,2,2],[3,3,5,5,5,5,3,3,1,6,4,4,4,4,2,7,2],[3,3,5,5,5,5,3,3,1,6,4,4,4,4,2,7,7],[3,5,5,5,3,3,3,3,3,6,6,4,7,7,7,7,7],[3,3,3,3,3,8,3,6,3,6,6,6,6,7,7,7,7],[3,3,3,3,3,8,8,6,6,6,6,9,9,7,7,9,7],[3,10,10,10,3,8,8,6,6,6,6,6,9,9,9,9,7],[3,10,10,10,10,8,8,8,8,8,6,11,11,9,9,9,12],[3,10,10,10,10,13,8,8,8,8,11,11,11,11,12,12,12],[10,10,10,13,13,13,13,8,8,11,11,11,12,12,12,12,12],[10,14,13,13,13,15,15,8,8,15,11,11,12,11,11,12,12],[14,14,13,13,13,14,15,15,15,15,15,11,11,11,12,12,12],[14,14,14,13,13,14,15,15,16,15,15,15,16,11,12,12,12],[14,14,14,14,14,14,15,16,16,16,15,15,16,16,16,16,12],[14,14,14,14,14,14,15,15,16,16,16,16,16,16,12,12,12]]
+
+#一个非常有技巧的题
+size = 17
+stars = 4
+regions = [[0,0,0,0,1,1,1,1,1,1,1,1,1,2,2,2,2],[0,3,3,0,0,1,1,4,4,1,5,1,1,1,2,2,2],[0,3,0,0,1,1,1,4,4,5,5,5,1,2,2,2,6],[3,3,3,0,0,1,1,4,4,5,5,1,1,1,6,2,6],[3,3,3,0,0,4,4,4,4,4,5,5,5,6,6,6,6],[3,3,3,4,4,4,4,7,7,4,5,5,5,6,6,6,6],[3,3,3,8,8,4,4,4,7,4,9,5,5,9,6,6,6],[3,3,8,8,8,8,7,7,7,7,9,9,9,9,6,6,6],[3,8,8,8,8,8,7,10,7,7,11,9,9,9,9,6,6],[3,3,3,8,8,10,10,10,7,11,11,11,11,9,9,9,6],[12,10,10,8,8,10,10,11,11,11,11,9,9,9,9,9,6],[12,10,10,10,10,10,10,11,11,13,11,11,9,9,14,9,6],[12,12,10,10,10,10,13,13,13,13,11,11,9,14,14,14,14],[12,12,10,10,10,13,13,13,13,13,13,11,14,14,14,15,15],[12,16,16,16,10,10,16,13,13,16,13,13,15,14,15,15,15],[12,16,16,16,16,16,16,16,16,16,13,13,15,15,15,15,15],[12,12,12,12,16,16,16,16,16,13,13,13,15,15,15,15,15]]
+
+#改版后的新题
+size = 17
+stars = 4
+regions = [[0,0,0,0,0,0,0,1,2,2,2,2,3,3,3,3,3],[0,0,0,0,4,4,4,1,2,2,2,2,3,3,3,3,3],[0,0,0,4,4,4,4,1,2,2,2,2,5,5,5,3,3],[0,0,0,0,4,4,4,1,2,2,2,2,2,2,5,3,3],[0,4,4,4,4,4,4,1,1,2,2,2,2,5,5,3,3],[0,0,4,4,4,4,1,1,6,6,6,7,5,5,3,3,3],[0,8,8,4,4,4,4,4,6,7,7,7,5,7,7,7,3],[8,8,4,4,4,4,6,6,6,7,7,7,7,7,7,7,7],[9,8,8,8,8,4,6,10,11,7,7,7,7,7,7,7,7],[9,9,9,9,9,10,6,10,11,11,11,7,7,7,7,12,7],[9,9,9,9,9,10,10,10,11,10,10,7,13,12,7,12,7],[9,9,9,10,10,10,11,11,11,10,10,13,13,12,7,12,7],[9,14,10,10,15,10,10,10,10,10,10,13,13,12,12,12,12],[14,14,10,10,15,15,10,10,10,10,10,13,13,13,12,16,12],[14,14,14,14,14,15,10,10,10,10,13,13,13,16,12,16,16],[14,14,14,14,14,15,10,15,13,13,13,13,13,16,16,16,16],[14,14,14,14,14,15,15,15,13,13,13,13,13,16,16,16,16]]
 
 size,stars,regions=fetch_star_battle(url="https://cn.puzzle-star-battle.com/?size=9")
 

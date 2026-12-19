@@ -1,3 +1,67 @@
+from playwright.sync_api import sync_playwright
+import tkinter as tk
+
+def fetch_minesweeper(url="https://www.puzzle-minesweeper.com/"):
+    """
+    新版扫雷无头抓取器（适配 pz-board SVG 引擎）
+    返回 task = [[数字或None, ...], ...]
+    """
+    print(f"正在后台抓取扫雷: {url} ...")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-text-given text")
+
+        task = page.evaluate("""() => {
+            let paperEl = document.querySelector('.pz-l-paper');
+            let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
+
+            let items = textEls.map(t => ({
+                x: parseFloat(t.getAttribute('x')),
+                y: parseFloat(t.getAttribute('y')),
+                num: parseInt(t.textContent.trim(), 10)
+            })).filter(it => !isNaN(it.x) && !isNaN(it.y) && !isNaN(it.num));
+
+            function calcStep(coords) {
+                let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+                let diffs = [];
+                for (let i = 1; i < sorted.length; i++) {
+                    if (sorted[i] - sorted[i - 1] > 5) diffs.push(sorted[i] - sorted[i - 1]);
+                }
+                if (!diffs.length) return 0;
+                let minD = Math.min(...diffs);
+                for (let k = 1; k <= 10; k++) {
+                    let cand = minD / k;
+                    if (cand < 8) break;
+                    if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
+                }
+                return minD;
+            }
+
+            let step = calcStep(items.map(it => it.x)) || calcStep(items.map(it => it.y));
+            let bbox = paperEl.getBBox();
+            let width = Math.round(bbox.width / step);
+            let height = Math.round(bbox.height / step);
+            let originX = bbox.x + (bbox.width - width * step) / 2;
+            let originY = bbox.y + (bbox.height - height * step) / 2;
+
+            let task = Array.from({length: height}, () => Array(width).fill(null));
+            items.forEach(({x, y, num}) => {
+                let c = Math.floor((x - originX) / step);
+                let r = Math.floor((y - originY) / step);
+                if (r >= 0 && r < height && c >= 0 && c < width) {
+                    task[r][c] = num;
+                }
+            });
+
+            return task;
+        }""")
+
+        browser.close()
+        print(f"✔ 抓取成功！尺寸: {len(task[0])}x{len(task)}")
+        return task
+
 def find_near(a) : #返回包含所有相邻坐标元组的列表
     res=[]
     for i in range(a[0]-1, a[0]+2):
@@ -123,6 +187,7 @@ def near_horse(a): #马步，难度系数2.7
 task = [[2,None,3,None,None,None,None,0,None,None,1,1,None,None,1,None,None,0,None,None,None,None,5,None,None,2,None,2,None,0],[None,None,None,None,3,None,None,None,None,0,None,None,None,None,None,None,1,None,None,1,None,None,None,None,None,None,4,None,None,None],[None,1,1,None,None,None,3,None,1,1,None,3,None,None,1,0,None,None,None,None,None,5,None,None,None,3,5,None,3,None],[None,None,None,None,None,1,2,None,None,None,None,None,None,None,None,1,None,1,None,4,None,None,2,None,None,None,None,None,None,2],[0,None,None,1,None,None,2,None,None,None,2,3,None,None,1,None,None,None,None,None,5,None,3,None,4,None,None,1,None,None],[None,None,None,None,None,None,1,None,None,1,None,None,5,None,None,None,None,None,3,None,None,None,2,2,None,None,2,None,None,2],[None,None,5,None,4,None,2,0,None,0,None,None,None,None,2,None,3,None,None,None,None,4,None,None,1,2,None,None,None,None],[None,2,None,None,None,None,None,None,None,None,2,None,None,None,None,None,1,None,2,None,2,None,None,None,None,None,None,1,None,None],[None,None,None,3,None,None,None,3,None,None,None,0,None,1,None,None,4,4,None,None,1,None,None,1,1,None,None,None,None,1],[1,None,1,1,None,1,None,None,None,None,None,None,None,2,None,None,None,None,None,2,None,None,None,1,None,None,None,2,None,None],[None,None,None,None,1,None,None,None,None,3,None,1,None,None,None,4,None,None,None,None,None,None,5,None,None,None,2,None,None,None],[None,2,None,None,None,2,None,None,1,None,2,None,2,None,None,None,None,None,2,None,None,None,5,None,4,2,None,3,None,2],[2,2,2,None,None,None,1,2,2,None,None,3,None,2,2,None,2,2,None,None,None,3,None,None,None,None,0,2,None,3],[None,None,None,None,1,None,None,None,None,None,None,2,None,None,1,None,None,None,None,None,None,3,None,4,None,2,1,None,None,None],[None,None,None,2,None,None,None,4,None,3,2,1,None,None,None,3,None,2,None,None,3,3,None,None,None,None,None,None,None,1],[3,None,None,None,0,None,None,None,2,None,None,None,1,None,None,None,2,2,None,None,4,None,None,3,None,None,None,0,None,None],[None,3,None,3,None,4,None,None,2,None,None,None,None,1,1,None,1,1,4,None,None,None,None,1,None,4,None,None,None,None],[None,4,None,None,None,None,None,3,None,None,3,None,None,None,None,1,None,None,4,None,3,None,2,None,3,None,None,None,None,2],[None,5,None,None,5,None,None,None,None,None,None,1,1,None,3,None,None,None,None,4,4,None,3,None,None,None,None,4,None,None],[None,4,3,None,None,2,2,2,None,None,2,None,None,3,None,None,None,3,None,None,None,None,None,4,2,None,2,None,None,2],[None,None,None,None,None,None,None,1,None,None,1,None,2,None,None,None,None,2,None,None,None,None,None,3,None,None,None,3,2,None],[None,None,None,None,None,1,0,None,1,None,None,4,None,None,2,2,None,None,None,3,2,2,None,None,None,None,None,None,1,None],[2,3,3,3,None,2,None,None,None,None,3,None,None,5,3,None,3,None,None,None,None,None,3,None,None,None,6,None,None,1],[None,None,3,None,None,None,None,None,None,4,None,None,None,None,None,None,None,None,4,None,3,None,None,0,None,None,None,None,3,None],[None,5,None,4,None,2,None,5,None,4,2,4,None,None,4,5,None,None,3,None,None,3,None,None,2,None,5,None,2,0],[None,4,None,2,None,2,None,3,None,None,1,3,None,None,None,None,None,None,4,1,None,None,None,None,None,None,None,None,None,None],[None,None,None,1,None,None,None,None,None,None,None,3,None,None,1,None,None,None,None,1,None,None,2,None,2,3,None,None,None,None],[1,None,None,2,3,None,None,1,None,None,None,None,3,None,1,1,2,None,None,None,None,3,None,2,2,None,5,None,None,2],[None,2,2,None,None,None,None,None,None,2,2,None,None,None,2,2,None,2,None,5,None,None,None,None,None,None,None,2,None,0],[None,None,1,None,None,2,None,2,None,None,0,2,None,None,None,None,1,None,None,None,None,3,2,None,2,2,None,None,None,None]]
 
 #
+task = fetch_minesweeper('https://cn.puzzle-minesweeper.com/daily-minesweeper/')
 
 size=len(task)
 answer=[[-1] * size for _ in range(size)]
@@ -153,7 +218,6 @@ for i in range(size):
 print(unknown)
 
 
-import tkinter as tk
 def show_board(task, answer):
     size = len(task)
     root = tk.Tk()

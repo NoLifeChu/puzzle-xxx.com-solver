@@ -4,76 +4,57 @@ import tkinter as tk
 
 def fetch_shikaku(url="https://www.puzzle-shikaku.com/"):
     """
-    输入数方网页链接（支持每日、长方形等任意尺寸页面），
-    后台静默抓取并直接返回 (width, height, grid)
-    - width: 宽/列数 (int)
-    - height: 高/行数 (int)
-    - grid: 2D 矩阵 (数字为线索面积，空格为 None)
+    新版数方无头抓取器（适配 pz-board SVG 引擎）
+    返回 (width, height, grid)
     """
-    print(f"正在后台启动无头浏览器抓取数方页面: {url} ...")
+    print(f"正在后台抓取数方: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
-        page.goto(url)
-
-        # 核心等待：等棋盘所有格子加载就位
-        page.wait_for_selector(".shikaku-cell-back .cell.selectable, .cell.selectable")
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-text-given text")
 
         data = page.evaluate("""() => {
-            let cells = Array.from(document.querySelectorAll('.shikaku-cell-back .cell.selectable, .cell.selectable'));
+            let paperEl = document.querySelector('.pz-l-paper');
+            let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
 
-            function getPx(el, prop) {
-                let val = el.style[prop];
-                if (val && val.includes('px')) return parseFloat(val);
-                return el.getBoundingClientRect()[prop === 'top' ? 'top' : 'left'];
-            }
+            let items = textEls.map(t => ({
+                x: parseFloat(t.getAttribute('x')),
+                y: parseFloat(t.getAttribute('y')),
+                num: parseInt(t.textContent.trim(), 10)
+            })).filter(it => !isNaN(it.x) && !isNaN(it.y) && !isNaN(it.num));
 
-            function cluster(values) {
-                values.sort((a, b) => a - b);
-                let res = [];
-                values.forEach(v => {
-                    if (!res.some(existing => Math.abs(existing - v) < 5)) {
-                        res.push(v);
-                    }
-                });
-                return res.sort((a, b) => a - b);
-            }
-
-            let allY = cells.map(c => getPx(c, 'top'));
-            let allX = cells.map(c => getPx(c, 'left'));
-
-            let uniqueY = cluster(allY);
-            let uniqueX = cluster(allX);
-
-            let height = uniqueY.length;
-            let width = uniqueX.length;
-
-            function getIndex(val, arr) {
-                let bestIdx = 0, minDiff = 999999;
-                for (let i = 0; i < arr.length; i++) {
-                    let diff = Math.abs(val - arr[i]);
-                    if (diff < minDiff) {
-                        minDiff = diff;
-                        bestIdx = i;
-                    }
+            function calcStep(coords) {
+                let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+                let diffs = [];
+                for (let i = 1; i < sorted.length; i++) {
+                    if (sorted[i] - sorted[i - 1] > 5) diffs.push(sorted[i] - sorted[i - 1]);
                 }
-                return bestIdx;
+                if (!diffs.length) return 0;
+                let minD = Math.min(...diffs);
+                for (let k = 1; k <= 20; k++) {
+                    let cand = minD / k;
+                    if (cand < 8) break;
+                    if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
+                }
+                return minD;
             }
+
+            let step = calcStep(items.map(it => it.x)) || calcStep(items.map(it => it.y));
+            let bbox = paperEl.getBBox();
+            let width = Math.round(bbox.width / step);
+            let height = Math.round(bbox.height / step);
+            let originX = bbox.x + (bbox.width - width * step) / 2;
+            let originY = bbox.y + (bbox.height - height * step) / 2;
 
             let grid = Array.from({length: height}, () => Array(width).fill(null));
-
-            cells.forEach(c => {
-                let y_px = getPx(c, 'top');
-                let x_px = getPx(c, 'left');
-
-                let r = getIndex(y_px, uniqueY);
-                let col = getIndex(x_px, uniqueX);
-
-                let txt = c.innerText.trim();
-                grid[r][col] = (txt !== "" && !isNaN(txt)) ? parseInt(txt) : null;
+            items.forEach(({x, y, num}) => {
+                let c = Math.floor((x - originX) / step);
+                let r = Math.floor((y - originY) / step);
+                if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = num;
             });
 
-            return { width: width, height: height, grid: grid };
+            return { width, height, grid };
         }""")
 
         browser.close()
@@ -360,7 +341,12 @@ width = 40
 height = 50
 grid = [[None,2,None,None,None,None,None,None,None,None,None,None,None,None,2,None,21,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,4],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,19,None,None,None,None,None,None,None,None,None,12,None,None,7],[None,None,8,None,None,None,None,None,None,None,55,None,None,None,None,None,None,16,None,None,None,None,None,None,2,None,12,None,None,None,None,None,None,4,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,3,None,None,5,None,None,None,6,None,None,None,None,7,None,None,None,3,2,None,None,15,None,5,None,None],[18,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,8,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,5,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,116,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,5,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2],[None,None,2,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,30,None,None,None,None,None,None,4,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,124,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,4,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,4,None,None,3,None,4,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,32,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,None,2,None,None,None],[None,4,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,23,None,None,None,None,None,None,None,None,None,None,3,None,None,None,None,None,None,None,None],[None,None,2,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,4,None,None,None,None,None,None,4,2,2,None,3,None,None,None,None,None,None,51,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,20,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,6,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,10,None,None,None,4,None,None,None,None,None,None,None,None,None,36,None,None,None,None,None],[None,18,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,2,None,4,None,18,None,None,None,None,None,None,None,None,None],[None,None,None,8,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,4,None,4,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,10,None,None,None,None,2,None,None,None,None,None,None,None,None,None,None,None,None,None],[10,None,None,3,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,5,5,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,150,None,None,None,None,None,None,None,None,None,None,None,4,3,None,None,None,None,None,42,None,None,None,None,None,None],[None,None,None,None,3,None,None,2,2,None,None,None,None,None,None,None,None,None,None,3,None,None,28,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,3,3,None,None,None,None,2,None,2,None,None,None,None,None,None,None,16,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,None,3,None,10,None],[None,None,None,None,None,9,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,10,None,None,None,None,None,None,None,None],[None,None,2,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,13,None,None,None,None],[None,None,None,28,None,None,None,4,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[12,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,5,None,None],[None,2,None,None,None,None,None,None,9,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,5,None,None,None,None,2],[None,None,None,None,None,None,None,3,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,4,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,11,None,None,None,None,None,None,None,None],[5,None,None,None,None,None,None,2,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,57,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,323,None,None,None,None,None,None,None,None,None,8],[None,None,None,3,None,None,None,None,5,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,39,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,7,12,5,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,3,None,None,None,3,None,None,None,None],[8,None,None,None,32,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,None,None,None,4],[None,None,4,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,None,36,None,None,None,None,None,None],[None,None,None,None,8,None,None,2,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,16,None,None,None,None,None,None,4,None,None,None,None,None,None,None,4,None],[2,None,None,None,None,None,None,None,5,None,None,None,None,None,None,5,None,None,None,None,None,None,None,None,None,None,None,22,None,None,None,None,None,None,None,None,None,None,None,3],[None,None,None,None,None,None,None,None,None,18,None,None,None,None,None,None,None,None,None,None,None,None,None,5,None,7,None,None,None,None,None,None,None,None,3,2,None,None,6,None],[2,4,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,4,2,None,None,None,None,None],[None,2,None,None,60,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,5]]
 
-width,height,grid=fetch_shikaku('https://cn.puzzle-shikaku.com/?size=7')
+#width,height,grid=fetch_shikaku('https://cn.puzzle-shikaku.com/?size=7')
+
+
+width = 30
+height = 40
+grid = [[None,None,3,None,None,None,None,None,None,2,None,None,None,None,None,None,None,None,3,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,16,None,3,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,24,None,None,None,None,6,None,None,None,None,None,None,None,None,None,None,6,16,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,32,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,5,None,None,None,None,None,None,None,None,None,None,None,None,None,None,3,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,3,None,4,None,None,None,None,None,None,None,None,None,None,2,None,2,None,None,None,None,None],[None,24,None,None,None,3,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,None,None,None,None,None,None],[None,None,None,None,None,None,3,None,None,10,None,None,None,None,None,None,None,12,None,None,None,3,None,None,None,None,None,None,None,None],[9,None,None,None,None,None,None,None,None,None,None,None,None,None,None,5,None,None,6,None,None,None,None,None,None,None,None,None,None,None],[3,None,None,3,None,None,None,None,None,None,None,None,None,3,None,None,5,None,None,3,4,None,None,None,None,None,None,None,None,None],[None,None,4,None,18,None,None,None,None,None,None,None,None,None,2,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,8,None,None,None,2,2,None,None,10,110,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,None,None,None,None,None],[3,None,18,None,None,None,None,None,None,None,None,None,None,None,None,12,13,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,8,None,None,6,None,None,None,None,None],[2,None,None,None,None,None,None,None,None,None,None,None,None,None,27,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,17,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,2,14,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[12,2,2,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,3,None,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,5,None,None],[None,None,2,None,None,None,None,None,None,None,None,None,None,None,None,None,None,52,None,None,None,None,None,None,3,None,None,None,2,None],[None,None,None,None,None,None,None,None,None,136,None,None,None,None,None,None,None,None,None,None,None,None,None,None,6,None,None,None,None,None],[None,None,None,None,None,None,4,None,None,None,None,None,None,None,None,None,None,None,4,None,None,None,None,None,None,None,None,8,None,5],[None,None,None,None,None,3,8,2,None,None,None,None,None,None,None,None,None,None,None,None,2,7,None,None,None,24,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None],[None,None,None,7,None,None,None,2,2,None,None,None,None,None,None,None,None,None,12,None,None,None,None,None,None,None,None,None,None,5],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,22,None,None,None,None,None,None],[2,None,None,None,None,None,None,None,None,None,None,None,72,None,None,None,None,None,None,6,None,4,12,None,2,None,None,None,None,None],[None,None,None,None,14,None,None,None,None,None,None,None,None,None,None,None,None,None,3,None,None,None,None,None,None,None,None,None,None,None],[2,18,None,None,None,None,None,8,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,4,None,None,None],[3,None,None,None,None,None,None,None,None,None,None,None,12,None,None,None,None,None,None,2,None,None,None,None,None,None,None,None,None,None],[None,4,None,None,None,None,3,None,None,None,None,None,None,None,14,None,None,None,None,None,None,None,None,None,12,None,None,None,None,None],[5,None,None,None,None,None,None,None,None,None,60,None,None,None,None,None,10,None,None,None,None,2,None,None,None,None,12,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,2,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,6,None,3,None,2,2,None,None,None,None],[None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,None,2,6,None,None,4,None,None,4,None,None,None],[3,None,None,8,None,None,None,None,None,None,None,5,None,None,None,None,None,6,None,None,None,None,None,None,None,None,None,5,None,None]]
 
 grid=Grid(grid)
 number:list[Block]=[]

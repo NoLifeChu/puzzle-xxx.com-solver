@@ -4,93 +4,55 @@ import tkinter as tk
 
 def fetch_dominosa(url="https://www.puzzle-dominosa.com/"):
     """
-    输入 puzzle-dominosa 网页链接（支持每日、每周、每月等任意尺寸页面），
-    后台静默抓取并直接返回 (height, width, grid)
+    新版数邻无头抓取器（适配 pz-board SVG 引擎）
+    返回 (width, height, grid)
     """
-    print(f"正在后台启动无头浏览器抓取 Dominosa 页面: {url} ...")
+    print(f"正在后台抓取数邻: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
-        page.goto(url, wait_until="networkidle")
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-text-given text")
 
-        # 核心等待：等棋盘所有格子渲染就位
-        page.wait_for_selector("#game .cell", timeout=15000)
+        data = page.evaluate("""() => {
+            let paperEl = document.querySelector('.pz-l-paper');
+            let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
 
-        # 将经过实战验证的绝对坐标归一化脚本注入后台浏览器
-        result = page.evaluate("""() => {
-            // 1. 获取所有绝对定位的格子
-            let cells = Array.from(document.querySelectorAll('#game .cell'));
-            if (cells.length === 0) {
-                cells = Array.from(document.querySelectorAll(
-                    '#puzzleContainer .cell, [id*="puzzle"] .cell, .board-back ~ div[class*="cell"]'
-                ));
-            }
+            let items = textEls.map(t => ({
+                x: parseFloat(t.getAttribute('x')),
+                y: parseFloat(t.getAttribute('y')),
+                num: parseInt(t.textContent.trim(), 10)
+            })).filter(it => !isNaN(it.x) && !isNaN(it.y) && !isNaN(it.num));
 
-            // 2. 提取坐标与数值
-            const extracted = cells.map(c => {
-                const span = c.querySelector('span');
-                let val = span ? parseInt(span.textContent.trim(), 10) : NaN;
-                if (isNaN(val)) {
-                    const m = c.className.match(/cell(\\d+)/);
-                    if (m) val = parseInt(m[1], 10);
+            function calcStep(coords) {
+                let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+                let diffs = [];
+                for (let i = 1; i < sorted.length; i++) {
+                    if (sorted[i] - sorted[i - 1] > 5) diffs.push(sorted[i] - sorted[i - 1]);
                 }
-                return {
-                    top: parseInt(c.style.top, 10),
-                    left: parseInt(c.style.left, 10),
-                    val: val
-                };
-            }).filter(d => !isNaN(d.val) && !isNaN(d.top) && !isNaN(d.left));
-
-            if (extracted.length === 0) {
-                return { error: "未找到任何格子，请检查页面是否已加载完毕。" };
+                return diffs.length ? Math.min(...diffs) : 0;
             }
 
-            // 3. 根据 top / left 的最小正差值，动态计算每格宽高
-            const uniqSort = arr => [...new Set(arr)].sort((a, b) => a - b);
-            const tops = uniqSort(extracted.map(d => d.top));
-            const lefts = uniqSort(extracted.map(d => d.left));
+            let step = calcStep(items.map(it => it.x)) || calcStep(items.map(it => it.y));
+            let bbox = paperEl.getBBox();
+            let width = Math.round(bbox.width / step);
+            let height = Math.round(bbox.height / step);
+            let originX = bbox.x + (bbox.width - width * step) / 2;
+            let originY = bbox.y + (bbox.height - height * step) / 2;
 
-            let cellH = 0, cellW = 0;
-            for (let i = 1; i < tops.length; i++) {
-                const diff = tops[i] - tops[i - 1];
-                if (diff > 0) { cellH = diff; break; }
-            }
-            for (let i = 1; i < lefts.length; i++) {
-                const diff = lefts[i] - lefts[i - 1];
-                if (diff > 0) { cellW = diff; break; }
-            }
-            if (!cellH || !cellW) {
-                const inner = cells[0] ? cells[0].querySelector('div') : null;
-                if (inner) {
-                    if (!cellH) cellH = parseInt(inner.style.height, 10) || 22;
-                    if (!cellW) cellW = parseInt(inner.style.width, 10) || 22;
-                }
-                if (!cellH) cellH = 22;
-                if (!cellW) cellW = 22;
-            }
-
-            // 4. 计算行列数并填装二维数组
-            const rows = Math.round(Math.max(...extracted.map(d => d.top)) / cellH) + 1;
-            const cols = Math.round(Math.max(...extracted.map(d => d.left)) / cellW) + 1;
-
-            const grid = Array.from({length: rows}, () => Array(cols).fill(0));
-            extracted.forEach(d => {
-                const r = Math.round(d.top / cellH);
-                const c = Math.round(d.left / cellW);
-                if (r >= 0 && r < rows && c >= 0 && c < cols) grid[r][c] = d.val;
+            let grid = Array.from({length: height}, () => Array(width).fill(0));
+            items.forEach(({x, y, num}) => {
+                let c = Math.floor((x - originX) / step);
+                let r = Math.floor((y - originY) / step);
+                if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = num;
             });
 
-            return { height: rows, width: cols, grid: grid };
+            return { width, height, grid };
         }""")
 
         browser.close()
-
-        if result.get("error"):
-            raise RuntimeError(result["error"])
-
-        print(f"✔ 抓取成功！识别尺寸: {result['height']} 行 x {result['width']} 列")
-        return result["height"], result["width"], result["grid"]
-
+        print(f"✔ 抓取成功！尺寸: 宽 {data['width']} x 高 {data['height']}")
+        return data["width"], data["height"], data["grid"]
 
 def visualize_puzzle(width, height, grid, bigdict, yesdict):
     """
@@ -254,8 +216,8 @@ height=26
 grid=[[23,10,3,0,11,18,3,17,14,7,22,24,4,9,13,15,12,15,19,19,4,22,8,10,9,12,2],[8,5,8,21,21,9,15,17,6,20,24,17,0,8,1,4,21,24,3,19,23,19,3,9,9,16,9],[7,18,12,4,23,5,17,0,19,18,5,23,0,10,2,4,8,22,25,20,2,0,23,4,18,20,24],[9,13,25,17,9,25,12,1,1,10,2,8,5,23,6,22,16,1,9,25,8,17,16,2,18,6,4],[25,25,3,23,21,5,16,25,21,22,14,7,16,3,2,24,16,11,20,0,9,19,24,0,8,20,4],[23,14,17,6,15,22,23,3,7,9,11,0,21,10,21,15,6,2,3,12,20,21,13,20,3,8,19],[17,14,14,19,24,24,9,11,13,6,18,20,11,7,7,15,7,10,0,18,16,1,20,10,1,16,7],[19,12,12,18,7,6,18,16,4,14,0,15,7,12,17,14,3,22,6,16,5,3,25,2,10,20,2],[10,25,14,12,23,15,18,24,5,2,19,20,24,11,12,4,6,6,15,13,3,13,16,25,10,24,23],[15,15,18,6,18,19,15,20,19,11,10,20,14,19,9,23,15,7,8,17,13,18,18,24,20,14,10],[18,25,8,16,3,22,19,8,5,0,16,1,22,0,6,5,19,9,6,19,19,1,0,6,21,0,14],[13,8,3,23,2,0,9,16,2,11,13,16,6,13,16,18,19,20,23,5,1,24,18,5,13,7,25],[11,9,4,5,22,22,22,4,17,2,15,19,12,10,6,17,4,6,3,15,11,9,16,4,8,5,23],[0,12,3,21,7,3,25,5,3,7,11,12,13,10,25,10,12,23,17,10,0,19,19,21,17,15,2],[11,23,3,11,17,18,21,0,15,3,25,21,14,13,23,12,4,23,13,13,15,10,25,5,17,4,2],[24,14,1,12,22,14,13,2,19,0,25,12,5,22,7,13,13,14,17,19,12,7,22,9,22,9,8],[11,11,8,12,3,15,1,11,10,10,1,13,7,16,1,11,24,3,13,18,25,25,16,4,21,21,14],[7,16,21,4,18,24,12,1,6,10,24,24,0,8,8,5,5,12,21,7,4,16,17,8,5,6,9],[18,8,22,20,20,1,1,8,16,4,5,14,21,11,12,11,17,23,25,8,11,14,16,7,15,4,16],[0,1,10,2,15,10,9,9,16,23,1,1,10,5,8,24,3,2,17,6,2,19,22,7,25,6,0],[4,24,3,1,16,11,8,19,14,10,7,14,3,3,21,9,22,14,20,21,17,22,11,6,11,23,1],[17,12,14,5,21,20,6,21,1,13,2,2,21,15,17,24,24,23,20,21,2,13,22,19,22,4,25],[20,20,5,5,11,11,25,7,17,2,20,0,9,2,12,15,13,1,2,22,6,15,1,10,6,3,21],[12,22,12,1,6,5,2,23,23,17,5,12,8,6,9,15,0,15,24,13,2,4,20,13,13,10,4],[25,15,21,9,0,14,25,8,7,20,0,1,20,7,18,11,23,0,7,4,11,14,19,8,7,24,25],
 [17,24,1,22,4,10,21,22,20,5,25,24,13,18,18,18,22,23,14,18,17,9,24,14,16,18,14]]
 
-height, width, grid = fetch_dominosa('https://cn.puzzle-dominosa.com/?size=10')
 
+width, height, grid = fetch_dominosa('https://cn.puzzle-dominosa.com/?size=10')
 
 #数字范围：0~height-1，共height个数字
 
@@ -288,12 +250,14 @@ for i, j in product(range(height), range(height)):
             comdict_n2[(i,j)]=False#还未占有
 
 order=0
+last_order=-1
 progress=0
 for i in yesdict:
     progress+=len(yesdict[i])
 last_progress=height*width*4
-while last_progress>progress:#现在最小进展变成了yesdict减少；所以考察progress的单调减少
+while order>last_order or last_progress>progress:#现在最小进展变成了yesdict减少；所以考察progress的单调减少
     print(progress)
+    last_order=order
     last_progress=progress
     #DE1.0：若全场只有这里有这个组合，组上
     temdict={}#键为数字组合

@@ -1,134 +1,127 @@
 from playwright.sync_api import sync_playwright
 import tkinter as tk
 
-from playwright.sync_api import sync_playwright
-
-def fetch_binairo_plus(url="https://www.puzzle-binairo.com/"):
-    """
-    全自动后台静默抓取黑白+（支持每日 24x24、每月 30x40 等任意尺寸）
-    返回格式:
-        width: 宽度
-        height: 高度
-        grid: height * width 二维矩阵 (1黑, 0白, -1未知)
-        same_pairs: 相等关系元组列表 [((r1, c1), (r2, c2)), ...]
-        diff_pairs: 不等关系元组列表 [((r1, c1), (r2, c2)), ...]
-    """
-    print(f"正在后台启动无头浏览器抓取黑白+题目: {url} ...")
+def _fetch_binairo_common(url):
+    print(f"正在后台抓取: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
-        page.goto(url)
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-paper")
 
-        # 核心等待：等棋盘所有格子加载就位
-        page.wait_for_selector('div[tabindex="-1"]')
-
-        # 注入实测验证成功的像素对齐脚本
         data = page.evaluate("""() => {
-            let cells = Array.from(document.querySelectorAll('div[tabindex="-1"]')).filter(c => 
-                c.classList.contains('cell') || c.classList.contains('task-cell')
-            );
+            let paperEl = document.querySelector('.pz-l-paper');
 
-            cells.sort((a, b) => a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft);
-
-            let rowsMap = new Map();
-            cells.forEach(c => {
-                let top = c.offsetTop;
-                let foundKey = null;
-                for (let k of rowsMap.keys()) {
-                    if (Math.abs(k - top) < 5) { foundKey = k; break; }
-                }
-                if (foundKey === null) { foundKey = top; rowsMap.set(foundKey, []); }
-                rowsMap.get(foundKey).push(c);
-            });
-
-            let sortedRowTops = Array.from(rowsMap.keys()).sort((a, b) => a - b);
-            let height = sortedRowTops.length;
-            let width = rowsMap.get(sortedRowTops[0]).length;
-
-            let firstRow = rowsMap.get(sortedRowTops[0]);
-            firstRow.sort((a, b) => a.offsetLeft - b.offsetLeft);
-            let sortedColLefts = firstRow.map(c => c.offsetLeft);
-
-            let cell_h = sortedRowTops.length > 1 ? (sortedRowTops[1] - sortedRowTops[0]) : 35;
-            let cell_w = sortedColLefts.length > 1 ? (sortedColLefts[1] - sortedColLefts[0]) : 35;
-
-            // 1. 提取基础棋盘
-            let grid = [];
-            for (let topKey of sortedRowTops) {
-                let rowCells = rowsMap.get(topKey);
-                rowCells.sort((a, b) => a.offsetLeft - b.offsetLeft);
-                let rowData = [];
-                for (let c of rowCells) {
-                    if (c.classList.contains('cell-1')) rowData.push(1);
-                    else if (c.classList.contains('cell-0')) rowData.push(0);
-                    else rowData.push(-1);
-                }
-                grid.push(rowData);
+            function getPathStrings(selector) {
+                let res = [];
+                document.querySelectorAll(selector).forEach(el => {
+                    if (el.tagName.toLowerCase() === 'path') {
+                        res.push(el.getAttribute('d') || '');
+                    } else {
+                        el.querySelectorAll('path').forEach(p => res.push(p.getAttribute('d') || ''));
+                    }
+                });
+                return res;
             }
 
-            // 2. 提取修正后的线索对 (修正作者 h/v 分界线反转)
-            let clues = Array.from(document.querySelectorAll('.comparison-clue'));
+            function parseCircles(selector) {
+                let res = [];
+                getPathStrings(selector).forEach(d => {
+                    let reg = /[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*a\\s*([\\d.-]+)/g;
+                    let m;
+                    while ((m = reg.exec(d)) !== null) {
+                        res.push({ cx: parseFloat(m[1]) + parseFloat(m[3]), cy: parseFloat(m[2]) });
+                    }
+                });
+                return res;
+            }
+
+            let blackCircles = parseCircles('.pz-s-bp-dot-on, .pz-s-b-dot-b');
+            let whiteCircles = parseCircles('.pz-s-bp-dot, .pz-s-b-dot-w');
+            if (!blackCircles.length && !whiteCircles.length) {
+                blackCircles = parseCircles('.pz-s-bp-on, .pz-s-b-black');
+                whiteCircles = parseCircles('.pz-s-bp-hole, .pz-s-b-in');
+            }
+
+            let allCircles = blackCircles.concat(whiteCircles);
+            function calcStep(coords) {
+                let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+                let diffs = [];
+                for (let i = 1; i < sorted.length; i++) {
+                    if (sorted[i] - sorted[i - 1] > 8) diffs.push(sorted[i] - sorted[i - 1]);
+                }
+                if (!diffs.length) return 0;
+                let minD = Math.min(...diffs);
+                for (let k = 1; k <= 30; k++) {
+                    let cand = minD / k;
+                    if (cand < 15) break;
+                    if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
+                }
+                return minD;
+            }
+
+            let step = calcStep(allCircles.map(c => c.cx)) || calcStep(allCircles.map(c => c.cy));
+            let bbox = paperEl.getBBox();
+            let width = Math.round(bbox.width / step);
+            let height = Math.round(bbox.height / step);
+            let originX = bbox.x + (bbox.width - width * step) / 2;
+            let originY = bbox.y + (bbox.height - height * step) / 2;
+
+            let grid = Array.from({length: height}, () => Array(width).fill(-1));
+            blackCircles.forEach(({cx, cy}) => {
+                let c = Math.floor((cx - originX) / step), r = Math.floor((cy - originY) / step);
+                if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = 1;
+            });
+            whiteCircles.forEach(({cx, cy}) => {
+                let c = Math.floor((cx - originX) / step), r = Math.floor((cy - originY) / step);
+                if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = 0;
+            });
+
+            let xPoints = [];
+            getPathStrings('.pz-l-text-given .pz-s-bp-clue').forEach(d => {
+                d.split(/(?=[Mm])/).forEach(sp => {
+                    if (sp.includes('q')) {
+                        let m = /^[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)/.exec(sp);
+                        if (m) xPoints.push({ x: parseFloat(m[1]), y: parseFloat(m[2]) });
+                    }
+                });
+            });
+
             let same_pairs = [];
             let diff_pairs = [];
-
-            function findClosestIndex(arr, val) {
-                let bestIdx = 0, minDiff = Infinity;
-                for (let i = 0; i < arr.length; i++) {
-                    let diff = Math.abs(arr[i] - val);
-                    if (diff < minDiff) { minDiff = diff; bestIdx = i; }
-                }
-                return bestIdx;
-            }
-
-            clues.forEach(el => {
-                let isEq = el.classList.contains('eqh') || el.classList.contains('eqv') || el.classList.contains('icon-eq');
-                let isLeftRight = el.classList.contains('eqv') || el.classList.contains('nev');
-
-                let top = el.offsetTop;
-                let left = el.offsetLeft;
-
-                if (isLeftRight) {
-                    let r = findClosestIndex(sortedRowTops, top - cell_h / 2);
-                    let rightCol = findClosestIndex(sortedColLefts, left);
-                    let leftCol = rightCol - 1;
-
-                    if (0 <= r && r < height && 0 <= leftCol && rightCol < width) {
-                        let pair = [[r, leftCol], [r, rightCol]];
-                        if (isEq) same_pairs.push(pair);
-                        else diff_pairs.push(pair);
-                    }
-                } else {
-                    let c = findClosestIndex(sortedColLefts, left - cell_w / 2);
-                    let bottomRow = findClosestIndex(sortedRowTops, top);
-                    let topRow = bottomRow - 1;
-
-                    if (0 <= c && c < width && 0 <= topRow && bottomRow < height) {
-                        let pair = [[topRow, c], [bottomRow, c]];
-                        if (isEq) same_pairs.push(pair);
-                        else diff_pairs.push(pair);
+            getPathStrings('.pz-l-text-given .pz-s-bp-clue-box').forEach(d => {
+                let regBox = /[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*h\\s*([\\d.-]+)/g;
+                let m;
+                while ((m = regBox.exec(d)) !== null) {
+                    let bx = parseFloat(m[1]), by = parseFloat(m[2]), bw = parseFloat(m[3]);
+                    let cx = bx + bw / 2 + 1.5, cy = by + bw / 2 + 3.5;
+                    let fx = (cx - originX) / step, fy = (cy - originY) / step;
+                    let isDiff = xPoints.some(pt => pt.x >= bx - 5 && pt.x <= bx + bw + 10 && pt.y >= by - 5 && pt.y <= by + bw + 15);
+                    if (Math.abs(fx - Math.round(fx)) < Math.abs(fy - Math.round(fy))) {
+                        let c = Math.round(fx), r = Math.floor(fy);
+                        if (r >= 0 && r < height && c >= 1 && c < width) {
+                            (isDiff ? diff_pairs : same_pairs).push([[r, c - 1], [r, c]]);
+                        }
+                    } else {
+                        let r = Math.round(fy), c = Math.floor(fx);
+                        if (r >= 1 && r < height && c >= 0 && c < width) {
+                            (isDiff ? diff_pairs : same_pairs).push([[r - 1, c], [r, c]]);
+                        }
                     }
                 }
             });
-
-            return {
-                width: width,
-                height: height,
-                grid: grid,
-                same_pairs: same_pairs,
-                diff_pairs: diff_pairs
-            };
+            return { width, height, grid, same_pairs, diff_pairs };
         }""")
-
         browser.close()
-        
-        # 将 JS 的嵌套数组转换为 Python 原生元组格式 [((r1, c1), (r2, c2)), ...]
-        same_pairs = [((p[0][0], p[0][1]), (p[1][0], p[1][1])) for p in data["same_pairs"]]
-        diff_pairs = [((p[0][0], p[0][1]), (p[1][0], p[1][1])) for p in data["diff_pairs"]]
+        return data
 
-        print(f"✔ 黑白+ 全自动抓取成功！尺寸: 宽 {data['width']} x 高 {data['height']}")
-        print(f"  相等符号(=): {len(same_pairs)} 个 | 不等符号(×): {len(diff_pairs)} 个")
-        
-        return data["width"], data["height"], data["grid"], same_pairs, diff_pairs
+def fetch_binairo_plus(url="https://www.puzzle-binairo.com/binairo-plus/"):
+    data = _fetch_binairo_common(url)
+    same = tuple((tuple(a), tuple(b)) for a, b in data["same_pairs"])
+    diff = tuple((tuple(a), tuple(b)) for a, b in data["diff_pairs"])
+    print(f"✔ 黑白+抓取成功！尺寸: {data['width']}x{data['height']} | =:{len(same)}, ×:{len(diff)}")
+    return data["width"], data["height"], data["grid"], same, diff
+
 
 def show_binairo(grid, same_pairs=None, diff_pairs=None):
     """
@@ -422,8 +415,7 @@ def analysis(subject,xy,location):#这次用数对的思想处理
             result.append((i,0))
     return result
 
-#自动
-#width, height, grid, same_pairs, diff_pairs = fetch_binairo_plus("https://cn.puzzle-binairo.com/monthly-binairo-plus/")
+
 
 #手动
 width = 30
@@ -432,7 +424,8 @@ grid = [[-1,1,-1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,-1,-1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,-
 same_pairs = (((0,9),(0,10)),((0,23),(1,23)),((0,25),(1,25)),((1,10),(1,11)),((1,15),(1,16)),((1,20),(2,20)),((2,1),(3,1)),((2,12),(2,13)),((2,28),(3,28)),((2,29),(3,29)),((4,15),(5,15)),((4,27),(4,28)),((6,7),(6,8)),((6,17),(6,18)),((7,2),(8,2)),((7,11),(7,12)),((7,26),(7,27)),((8,8),(8,9)),((8,12),(9,12)),((9,1),(9,2)),((10,12),(11,12)),((10,13),(11,13)),((12,27),(13,27)),((13,9),(14,9)),((13,10),(13,11)),((13,12),(14,12)),((13,17),(13,18)),((14,0),(15,0)),((14,5),(14,6)),((14,7),(15,7)),((14,22),(15,22)),((15,14),(15,15)),((15,21),(15,22)),((16,2),(16,3)),((16,24),(17,24)),((16,26),(17,26)),((17,1),(18,1)),((17,4),(17,5)),((17,11),(17,12)),((18,7),(18,8)),((18,20),(18,21)),((18,26),(18,27)),((19,6),(20,6)),((19,11),(20,11)),((20,18),(20,19)),((22,6),(23,6)),((22,16),(23,16)),((22,21),(22,22)),((22,23),(23,23)),((23,1),(23,2)),((23,5),(24,5)),((23,10),(24,10)),((23,18),(23,19)),((24,1),(24,2)),((24,14),(25,14)),((24,15),(25,15)),((24,19),(25,19)),((24,28),(24,29)),((25,0),(26,0)),((25,3),(26,3)),((26,0),(26,1)),((26,6),(26,7)),((26,19),(27,19)),((26,28),(27,28)),((27,26),(27,27)),((28,29),(29,29)),((29,2),(30,2)),((29,5),(29,6)),((29,19),(29,20)),((30,19),(31,19)),((32,6),(32,7)),((32,9),(33,9)),((32,19),(33,19)),((32,25),(33,25)),((33,0),(34,0)),((33,5),(33,6)),((33,9),(33,10)),((33,15),(34,15)),((34,21),(34,22)),((34,29),(35,29)),((35,18),(35,19)),((36,18),(37,18)),((36,22),(37,22)),((37,3),(38,3)),((37,9),(38,9)),((37,12),(38,12)),((37,23),(37,24)),((38,7),(39,7)),((38,20),(39,20)),((38,29),(39,29)),((39,13),(39,14)),((39,22),(39,23)),((39,24),(39,25)))
 diff_pairs = (((0,6),(0,7)),((0,6),(1,6)),((0,16),(1,16)),((0,18),(1,18)),((1,9),(1,10)),((1,11),(1,12)),((1,18),(1,19)),((1,19),(1,20)),((1,23),(1,24)),((2,0),(3,0)),((2,20),(2,21)),((2,21),(2,22)),((2,22),(2,23)),((3,19),(3,20)),((4,7),(5,7)),((4,10),(5,10)),((5,14),(5,15)),((7,16),(8,16)),((7,18),(7,19)),((7,19),(7,20)),((7,22),(7,23)),((7,27),(8,27)),((8,7),(8,8)),((8,21),(9,21)),((9,1),(10,1)),((9,21),(10,21)),((9,23),(9,24)),((9,26),(10,26)),((10,2),(10,3)),((11,1),(11,2)),((11,11),(11,12)),((11,15),(12,15)),((11,17),(11,18)),((11,18),(11,19)),((11,28),(11,29)),((11,29),(12,29)),((12,0),(13,0)),((12,6),(12,7)),((12,15),(12,16)),((12,27),(12,28)),((12,28),(13,28)),((13,1),(14,1)),((13,3),(13,4)),((13,5),(14,5)),((13,10),(14,10)),((13,19),(13,20)),((13,20),(13,21)),((14,0),(14,1)),((14,16),(14,17)),((14,16),(15,16)),((14,28),(14,29)),((15,7),(15,8)),((16,6),(17,6)),((16,12),(17,12)),((16,29),(17,29)),((17,17),(17,18)),((18,0),(19,0)),((18,15),(19,15)),((18,16),(19,16)),((19,10),(19,11)),((19,16),(20,16)),((19,18),(19,19)),((19,23),(19,24)),((19,25),(20,25)),((20,3),(20,4)),((20,3),(21,3)),((20,4),(21,4)),((20,25),(21,25)),((21,2),(21,3)),((21,7),(22,7)),((21,9),(21,10)),((22,20),(22,21)),((22,28),(23,28)),((23,28),(24,28)),((25,10),(26,10)),((26,6),(27,6)),((26,29),(27,29)),((28,8),(29,8)),((28,9),(28,10)),((28,9),(29,9)),((28,19),(29,19)),((29,15),(30,15)),((29,21),(29,22)),((30,9),(30,10)),((30,10),(31,10)),((30,25),(30,26)),((31,13),(31,14)),((31,15),(32,15)),((32,0),(33,0)),((32,7),(33,7)),((32,22),(32,23)),((33,4),(34,4)),((34,15),(34,16)),((34,24),(35,24)),((35,14),(36,14)),((35,18),(36,18)),((36,5),(36,6)),((36,8),(37,8)),((36,11),(36,12)),((36,11),(37,11)),((36,17),(37,17)),((37,1),(37,2)),((37,2),(37,3)),((37,5),(37,6)),((37,10),(37,11)),((38,0),(39,0)),((38,7),(38,8)),((38,8),(38,9)),((38,9),(38,10)),((38,11),(38,12)),((38,17),(38,18)),((38,26),(39,26)),((39,12),(39,13)))
 
-
+#自动
+width, height, grid, same_pairs, diff_pairs = fetch_binairo_plus("https://cn.puzzle-binairo.com/monthly-binairo-plus/")
 
 equal_actual_pairs=list(same_pairs)#这两个在实际解题中是需要变的
 cancal_actual_pairs=list(diff_pairs)

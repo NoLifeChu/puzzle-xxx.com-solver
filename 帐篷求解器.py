@@ -4,77 +4,80 @@ from itertools import product
 
 def fetch_tents(url="https://www.puzzle-tents.com/"):
     """
-    输入帐篷网页链接（支持每日、特殊尺寸等任意页面），
-    后台静默抓取并直接返回 (size, row_task, col_task, grid, tree_coords)
-    - grid: 2D 矩阵，1 为树，0 为未确定/空地
-    - tree_coords: 列表套元组，如 [(r, c), ...]
+    新版帐篷无头抓取器（适配 pz-board SVG 引擎）
+    返回 (size, row_task, col_task, grid, tree_coords)
     """
-    print(f"正在后台启动无头浏览器抓取帐篷页面: {url} ...")
+    print(f"正在后台抓取帐篷: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
-        page.goto(url)
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-glyph-given .pz-s-tn-trunk")
 
-        # 核心等待：等待棋盘格子与线索容器全部渲染就绪
-        page.wait_for_selector(".tents-cell-back .cell")
-        page.wait_for_selector("#taskLeft .cell.task, #taskLeft .task")
-
-        # 注入自动化提取脚本
         data = page.evaluate("""() => {
-            let rowContainer = document.querySelector('#taskLeft') || document.querySelector('#taskRight');
-            let rowEls = Array.from(rowContainer.querySelectorAll('.cell.task, .task'));
-            rowEls.sort((a, b) => a.offsetTop - b.offsetTop);
-            let row_task = rowEls.map(el => parseInt(el.innerText.trim())).filter(n => !isNaN(n));
+            let paperEl = document.querySelector('.pz-l-paper');
 
-            let colContainer = document.querySelector('#taskTop') || document.querySelector('#taskBottom');
-            let colEls = Array.from(colContainer.querySelectorAll('.cell.task, .task'));
-            colEls.sort((a, b) => a.offsetLeft - b.offsetLeft);
-            let col_task = colEls.map(el => parseInt(el.innerText.trim())).filter(n => !isNaN(n));
-
-            let size = row_task.length;
-
-            let gridContainer = document.querySelector('.tents-cell-back') || document.querySelector('.board-back');
-            let cells = Array.from(gridContainer.querySelectorAll('.cell'));
-            cells.sort((a, b) => {
-                let topDiff = a.offsetTop - b.offsetTop;
-                if (Math.abs(topDiff) > 5) return topDiff;
-                return a.offsetLeft - b.offsetLeft;
-            });
-
-            let grid = [];
-            let tree_coords = [];
-
-            for (let r = 0; r < size; r++) {
-                let row = [];
-                for (let c = 0; c < size; c++) {
-                    let cell = cells[r * size + c];
-                    if (cell && cell.classList.contains('tree-cell')) {
-                        row.push(1);
-                        tree_coords.push([r, c]);
+            function getPathStrings(selector) {
+                let res = [];
+                document.querySelectorAll(selector).forEach(el => {
+                    if (el.tagName.toLowerCase() === 'path') {
+                        res.push(el.getAttribute('d') || '');
                     } else {
-                        row.push(0);
+                        el.querySelectorAll('path').forEach(p => res.push(p.getAttribute('d') || ''));
                     }
-                }
-                grid.push(row);
+                });
+                return res;
             }
 
-            return {
-                size: size,
-                row_task: row_task,
-                col_task: col_task,
-                grid: grid,
-                tree_coords: tree_coords
-            };
+            function extractDock(selector, attr) {
+                let els = Array.from(document.querySelectorAll(selector)).filter(el =>
+                    !Array.from(el.classList).some(cls => cls.endsWith('-cnt'))
+                );
+                els.sort((a, b) => parseFloat(a.getAttribute(attr)) - parseFloat(b.getAttribute(attr)));
+                return els.map(el => ({
+                    pos: parseFloat(el.getAttribute(attr)),
+                    val: parseInt(el.textContent.trim(), 10)
+                })).filter(it => !isNaN(it.val));
+            }
+
+            let colItems = extractDock('.pz-l-dock-top text', 'x');
+            let rowItems = extractDock('.pz-l-dock-side text', 'y');
+            let col_task = colItems.map(it => it.val);
+            let row_task = rowItems.map(it => it.val);
+
+            let step = colItems.length >= 2 ? (colItems[1].pos - colItems[0].pos) : (rowItems[1].pos - rowItems[0].pos);
+            let bbox = paperEl.getBBox();
+            let width = col_tasks_len = col_task.length || Math.round(bbox.width / step);
+            let height = row_task.length || Math.round(bbox.height / step);
+            let originX = bbox.x + (bbox.width - width * step) / 2;
+            let originY = bbox.y + (bbox.height - height * step) / 2;
+
+            let grid = Array.from({length: height}, () => Array(width).fill(0));
+            let tree_coords = [];
+
+            getPathStrings('.pz-l-glyph-given .pz-s-tn-trunk').forEach(d => {
+                let reg = /[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*h\\s*([\\d.-]+)\\s*v\\s*([\\d.-]+)/g;
+                let m;
+                while ((m = reg.exec(d)) !== null) {
+                    let cx = parseFloat(m[1]) + parseFloat(m[3]) / 2;
+                    let cy = parseFloat(m[2]) + parseFloat(m[4]) / 2;
+                    let c = Math.floor((cx - originX) / step);
+                    let r = Math.floor((cy - originY) / step);
+                    if (r >= 0 && r < height && c >= 0 && c < width && grid[r][c] === 0) {
+                        grid[r][c] = 1;
+                        tree_coords.push([r, c]);
+                    }
+                }
+            });
+
+            tree_coords.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+            return { size: width, row_task, col_task, grid, tree_coords };
         }""")
 
         browser.close()
-
-        # 确保坐标转换为纯正的 Python 元组列表 [(r, c), ...]
-        tree_coords = [tuple(coord) for coord in data["tree_coords"]]
-
-        print(f"✔ 抓取成功！识别尺寸: {data['size']}x{data['size']}，共有 {len(tree_coords)} 棵树")
+        tree_coords = [tuple(p) for p in data["tree_coords"]]
+        print(f"✔ 抓取成功！尺寸: {data['size']}x{data['size']} | 共 {len(tree_coords)} 棵树")
         return data["size"], data["row_task"], data["col_task"], data["grid"], tree_coords
-
 def show_tents(size, row_task, col_task, grid, cor=None):
     """
     帐篷可视化窗口
@@ -341,8 +344,8 @@ def pairs_divide(aim,left_stars,pairs):
         return 1
     return 0
 
-#size, row_task, col_task, grid, tree_coords = fetch_tents()
-#这些日周月挑战都能解出来
+
+#这些日周月挑战都能解出来；和星之战一样有待重制
 size = 20
 row_task = [8,1,3,6,3,5,3,4,4,4,3,5,3,6,1,6,2,5,2,6]
 col_task = [2,6,3,5,4,5,2,6,3,5,3,3,6,2,6,1,6,2,6,4]
@@ -373,11 +376,7 @@ col_task = [4,9,2,8,5,6,7,4,10,3,8,6,4,8,5,9,3,7,6,5,8,4,6,5,5,7,6,6,5,9]
 grid = [[0,0,1,0,1,0,0,0,0,1,0,0,0,1,0,0,1,0,0,0,0,0,0,1,0,0,0,1,0,0],[0,1,0,0,0,1,0,0,1,0,0,0,0,0,0,0,1,0,0,0,1,1,0,0,0,0,0,0,0,0],[1,0,0,0,1,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,1,0,1,1,0,0],[0,0,0,0,0,1,0,1,0,0,1,1,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,0,0],[0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,1],[1,0,0,1,0,0,1,0,0,0,0,0,0,1,0,1,0,0,0,0,1,0,0,0,0,0,0,1,1,0],[1,0,0,1,0,1,0,0,0,1,0,0,0,0,1,0,0,1,0,1,0,0,0,0,0,1,0,0,0,0],[0,1,0,0,1,0,0,0,1,0,0,0,1,0,0,1,1,0,0,0,0,1,0,0,1,0,1,0,1,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0],[0,0,1,0,0,1,0,1,0,0,0,0,1,0,1,0,0,0,1,0,0,0,0,0,1,0,0,1,0,1],[0,1,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,1,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0],[0,0,0,0,0,0,0,1,0,1,0,1,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1],[1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,1,0,0,0,0,0],[1,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,1,0,0,0,0,1,0,0,0,0,1,0,0,0],[0,0,0,1,0,0,1,0,0,1,0,1,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,1,1,0],[0,0,0,0,1,0,0,0,0,0,0,0,1,0,1,0,0,1,0,0,0,0,0,1,0,1,0,0,0,0],[0,0,0,0,0,0,1,1,0,0,1,0,1,1,0,0,0,0,0,0,0,1,0,0,1,0,0,0,1,0],[0,0,0,1,0,0,0,0,1,0,0,0,0,1,0,1,0,0,1,0,1,0,0,0,0,0,0,1,0,0],[0,1,0,0,1,0,0,0,0,0,1,0,0,0,0,0,0,0,0,1,0,1,0,0,0,1,0,1,0,0],[0,0,1,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0],[0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,1,0],[0,1,0,0,0,0,0,0,1,0,1,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0],[1,0,0,0,1,0,1,0,0,0,1,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,1,0,1,0,0,0,1,0,1,0,0],[1,0,1,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,0,0,1,0,1,0,0,0,0,0,0,0],[0,1,0,0,0,1,0,0,1,1,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,1,0,0,0,0,0,0,0,1,0,1,0,0,0,1,0,0,0,1,0,0,1,0,0,1,1],[0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,0,1,1,0,0,0,0,0,1,0]]
 tree_coords = [(0, 2), (0, 4), (0, 9), (0, 13), (0, 16), (0, 23), (0, 27), (1, 1), (1, 5), (1, 8), (1, 16), (1, 20), (1, 21), (2, 0), (2, 4), (2, 13), (2, 24), (2, 26), (2, 27), (3, 5), (3, 7), (3, 10), (3, 11), (3, 15), (3, 23), (3, 29), (4, 20), (4, 24), (5, 7), (5, 12), (5, 17), (5, 21), (5, 29), (6, 0), (6, 3), (6, 6), (6, 13), (6, 15), (6, 20), (6, 27), (6, 28), (7, 0), (7, 3), (7, 5), (7, 9), (7, 14), (7, 17), (7, 19), (7, 25), (8, 1), (8, 4), (8, 8), (8, 12), (8, 15), (8, 16), (8, 21), (8, 24), (8, 26), (8, 28), (9, 20), (9, 22), (10, 2), (10, 5), (10, 7), (10, 12), (10, 14), (10, 18), (10, 24), (10, 27), (10, 29), (11, 1), (11, 9), (11, 14), (12, 5), (12, 6), (12, 8), (12, 25), (12, 26), (13, 7), (13, 9), (13, 11), (13, 15), (13, 23), (13, 29), (14, 0), (14, 8), (14, 19), (14, 20), (14, 24), (15, 0), (15, 7), (15, 15), (15, 16), (15, 21), (15, 26), (16, 3), (16, 6), (16, 9), (16, 11), (16, 20), (16, 27), (16, 28), (17, 4), (17, 12), (17, 14), (17, 17), (17, 23), (17, 25), (18, 6), (18, 7), (18, 10), (18, 12), (18, 13), (18, 21), (18, 24), (18, 28), (19, 3), (19, 8), (19, 13), (19, 15), (19, 18), (19, 20), (19, 27), (20, 1), (20, 4), (20, 10), (20, 19), (20, 21), (20, 25), (20, 27), (21, 2), (21, 13), (21, 14), (21, 22), (21, 28), (22, 7), (22, 20), (22, 22), (22, 28), (23, 1), (23, 8), (23, 10), (23, 16), (23, 24), (24, 0), (24, 4), (24, 6), (24, 10), (24, 14), (24, 16), (25, 8), (25, 13), (25, 19), (25, 21), (25, 25), (25, 27), (26, 0), (26, 2), (26, 9), (26, 15), (26, 20), (26, 22), (27, 1), (27, 5), (27, 8), (27, 9), (27, 18), (28, 4), (28, 12), (28, 14), (28, 18), (28, 22), (28, 25), (28, 28), (28, 29), (29, 11), (29, 17), (29, 21), (29, 22), (29, 28)]
 
-size = 15
-row_task = [4,3,2,3,3,3,4,2,3,4,1,4,3,2,4]
-col_task = [6,1,3,2,4,2,3,2,3,2,4,2,3,4,4]
-grid = [[0,0,1,0,0,0,0,0,0,0,0,0,0,0,1],[1,0,0,0,1,0,1,0,0,1,0,0,1,0,0],[0,0,0,0,0,0,0,0,1,0,0,0,0,0,0],[0,1,0,0,0,1,0,0,0,0,0,0,0,0,1],[0,0,0,0,0,0,0,1,0,0,0,1,1,0,0],[0,0,1,0,0,0,0,1,0,1,0,0,0,1,0],[1,1,0,0,0,1,0,1,0,0,1,0,0,0,0],[0,1,0,1,0,0,0,0,0,0,0,0,0,0,1],[1,0,0,0,0,1,0,0,1,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,1,0,0,1,0,0],[0,0,0,0,0,0,0,0,0,0,1,0,0,1,0],[0,0,1,0,0,0,1,1,0,0,0,0,0,1,1],[0,1,0,0,1,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,1,0,0,0,0,0,1,1,0],[1,0,0,0,0,0,0,0,1,0,0,0,0,0,0]]
-tree_coords = [(0, 2), (0, 14), (1, 0), (1, 4), (1, 6), (1, 9), (1, 12), (2, 8), (3, 1), (3, 5), (3, 14), (4, 7), (4, 11), (4, 12), (5, 2), (5, 7), (5, 9), (5, 13), (6, 0), (6, 1), (6, 5), (6, 7), (6, 10), (7, 1), (7, 3), (7, 14), (8, 0), (8, 5), (8, 8), (9, 9), (9, 12), (10, 10), (10, 13), (11, 2), (11, 6), (11, 7), (11, 13), (11, 14), (12, 1), (12, 4), (13, 6), (13, 12), (13, 13), (14, 0), (14, 8)]
+size, row_task, col_task, grid, tree_coords = fetch_tents('https://www.puzzle-tents.com/?size=8')
 
 #grid含义：0为未确定（白），1为树，2为帐篷，-1为叉（绿）
 def main(size, row_task, col_task, grid, tree_coords:list):

@@ -1,57 +1,87 @@
 (function() {
-    function getClues(selector, sortProp) {
-        let els = Array.from(document.querySelectorAll(selector));
-        els.sort((a, b) => a[sortProp] - b[sortProp]);
-        return els.map(el => {
-            let txt = el.innerText.trim();
-            return (txt !== "" && !isNaN(txt)) ? parseInt(txt) : 0;
+    let gridEl = document.querySelector('.pz-l-grid');
+    let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
+
+    if (!gridEl) {
+        console.error("未找到高楼 .pz-l-grid 图层！");
+        return;
+    }
+
+    // 1. 解析 pz-l-grid 中的所有主方格 (过滤掉 2px 阴影条，只保留大正方形)
+    let gridPath = Array.from(gridEl.querySelectorAll('path')).map(p => p.getAttribute('d') || '').join(' ');
+    let regCell = /[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*h\s*([\d.-]+)\s*v\s*([\d.-]+)/g;
+    let rawX = [], rawY = [];
+    let m;
+
+    while ((m = regCell.exec(gridPath)) !== null) {
+        let x = parseFloat(m[1]), y = parseFloat(m[2]);
+        let w = parseFloat(m[3]), h = parseFloat(m[4]);
+        if (w > 15) rawX.push(x + w / 2);
+        if (h > 15) rawY.push(y + h / 2);
+    }
+
+    function cluster(values) {
+        values.sort((a, b) => a - b);
+        let res = [];
+        values.forEach(v => {
+            if (!res.some(existing => Math.abs(existing - v) < 5)) res.push(v);
         });
+        return res.sort((a, b) => a - b);
     }
 
-    let topClues    = getClues('.task-top', 'offsetLeft');
-    let bottomClues = getClues('.task-bottom', 'offsetLeft');
-    let leftClues   = getClues('.task-left', 'offsetTop');
-    let rightClues  = getClues('.task-right', 'offsetTop');
+    let colCenters = cluster(rawX);
+    let rowCenters = cluster(rawY);
+    let size = rowCenters.length;
+    let step = colCenters[1] - colCenters[0];
 
-    let size = topClues.length;
-
-    // 1. 打包成 (起点, 终点) 的复合元组列表
-    let row_task = [];
-    let col_task = [];
-    for (let i = 0; i < size; i++) {
-        row_task.push([leftClues[i], rightClues[i]]);
-        col_task.push([topClues[i], bottomClues[i]]);
+    function getNearest(val, arr) {
+        let bestIdx = 0, minDiff = 999999;
+        for (let i = 0; i < arr.length; i++) {
+            let diff = Math.abs(val - arr[i]);
+            if (diff < minDiff) { minDiff = diff; bestIdx = i; }
+        }
+        return bestIdx;
     }
 
-    // 2. 抓取盘面已固定的数字
-    let gridCells = Array.from(document.querySelectorAll('.cell.selectable'));
-    gridCells.sort((a, b) => {
-        let topDiff = a.offsetTop - b.offsetTop;
-        if (Math.abs(topDiff) > 5) return topDiff;
-        return a.offsetLeft - b.offsetLeft;
+    // 2. 初始化数据结构
+    let row_task = Array.from({length: size}, () => [0, 0]);
+    let col_task = Array.from({length: size}, () => [0, 0]);
+    let grid = Array.from({length: size}, () => Array(size).fill(0));
+
+    // 3. 分离外围线索 (pz-t-clue) 与 内部数字 (pz-t-given)
+    textEls.forEach(t => {
+        let num = parseInt(t.textContent.trim(), 10);
+        if (isNaN(num)) return;
+
+        let x = parseFloat(t.getAttribute('x'));
+        let y = parseFloat(t.getAttribute('y'));
+
+        if (t.classList.contains('pz-t-given')) {
+            let r = getNearest(y, rowCenters);
+            let c = getNearest(x, colCenters);
+            grid[r][c] = num;
+        } else if (t.classList.contains('pz-t-clue')) {
+            if (x < colCenters[0] - step * 0.45) {
+                row_task[getNearest(y, rowCenters)][0] = num; // 左侧
+            } else if (x > colCenters[size - 1] + step * 0.45) {
+                row_task[getNearest(y, rowCenters)][1] = num; // 右侧
+            } else if (y < rowCenters[0] - step * 0.45) {
+                col_task[getNearest(x, colCenters)][0] = num; // 顶部
+            } else if (y > rowCenters[size - 1] + step * 0.45) {
+                col_task[getNearest(x, colCenters)][1] = num; // 底部
+            }
+        }
     });
 
-    let grid = [];
-    for (let r = 0; r < size; r++) {
-        let row = [];
-        for (let c = 0; c < size; c++) {
-            let cell = gridCells[r * size + c];
-            let numEl = cell ? cell.querySelector('.number') : null;
-            let txt = numEl ? numEl.innerText.trim() : "";
-            row.push(txt !== "" && !isNaN(txt) ? parseInt(txt) : 0);
-        }
-        grid.push(row);
-    }
+    // 4. 组装完全符合旧版格式的 Python 代码
+    let pyRow = `[${row_task.map(p => `(${p[0]}, ${p[1]})`).join(', ')}]`;
+    let pyCol = `[${col_task.map(p => `(${p[0]}, ${p[1]})`).join(', ')}]`;
 
-    // 3. 复制 Python 代码（统一规范，size 放在末尾通过 len 自动获取）
-    let pyCode = `row_task = ${JSON.stringify(row_task).replace(/\[/g, "(").replace(/\]/g, ")")}\n` +
-                 `col_task = ${JSON.stringify(col_task).replace(/\[/g, "(").replace(/\]/g, ")")}\n` +
+    let pyCode = `row_task = ${pyRow}\n` +
+                 `col_task = ${pyCol}\n` +
                  `grid = ${JSON.stringify(grid)}\n` +
-                 `size = len(row_task)`+`\n`;
+                 `size = len(row_task)`;
 
     copy(pyCode);
-
-    console.log(`%c✔ 高楼数据提取成功！(尺寸 ${size}x${size}) 已格式化为复合元组！`, "color: green; font-size: 14px; font-weight: bold;");
-    console.log("row_task 前3行预览:", row_task.slice(0, 3));
-    console.log("col_task 前3列预览:", col_task.slice(0, 3));
+    console.log(`%c✔ 新版高楼提取成功！尺寸: ${size}x${size}`, "color: green; font-weight: bold;");
 })();

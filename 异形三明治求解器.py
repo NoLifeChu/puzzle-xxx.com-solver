@@ -7,92 +7,83 @@ import colorsys
 import math
 from playwright.sync_api import sync_playwright
 
-def fetch_sandwich_sudoku(url="https://cn.puzzle-jigsaw-sudoku.com/?size=12"):
+def fetch_sandwich_sudoku(url="https://www.puzzle-jigsaw-sudoku.com/"):
     """
-    后台静默抓取（异形）三明治数独，返回 (size, grid, regions, row_task, col_task)
-    - size: 棋盘尺寸 (9)
-    - grid: 9x9 矩阵 (0: 空格, 1~size: 初始数字)
-    - regions: 9x9 区域编号矩阵
-    - row_task: 行三明治和列表 (int 或 None，注意 0 是有效和)
-    - col_task: 列三明治和列表 (int 或 None)
+    新版三明治数独无头抓取器（适配 pz-board SVG 引擎）
+    返回 (size, grid, regions, row_task, col_task)
     """
     print(f"正在后台抓取三明治数独: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
-        page.goto(url)
-        page.wait_for_selector(".sandwichTask")
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-text-given text")
 
         data = page.evaluate("""() => {
-            let container = document.querySelector('#game') || document.body;
-            let cells = Array.from(container.querySelectorAll('.sudoku-cell-back .cell.selectable'));
-            if (!cells.length) cells = Array.from(container.querySelectorAll('.cell.selectable'));
+            let paperEl = document.querySelector('.pz-l-paper');
+            let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
 
-            let items = cells.map(el => {
-                let rect = el.getBoundingClientRect();
-                return { el: el, cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2 };
-            });
-
-            function cluster(values) {
-                values.sort((a, b) => a - b);
+            function getPathStrings(selector) {
                 let res = [];
-                values.forEach(v => {
-                    if (!res.some(existing => Math.abs(existing - v) < 5)) res.push(v);
+                document.querySelectorAll(selector).forEach(el => {
+                    if (el.tagName.toLowerCase() === 'path') {
+                        res.push(el.getAttribute('d') || '');
+                    } else {
+                        el.querySelectorAll('path').forEach(p => res.push(p.getAttribute('d') || ''));
+                    }
                 });
-                return res.sort((a, b) => a - b);
+                return res;
             }
 
-            let uniqueY = cluster(items.map(it => it.cy));
-            let uniqueX = cluster(items.map(it => it.cx));
-            let size = uniqueY.length;
-
-            let maxCellX = uniqueX[size - 1] + 5, minCellX = uniqueX[0] - 5;
-            let maxCellY = uniqueY[size - 1] + 5, minCellY = uniqueY[0] - 5;
-
-            function getIndex(val, arr) {
-                let bestIdx = 0, minDiff = 999999;
-                for (let i = 0; i < arr.length; i++) {
-                    let diff = Math.abs(val - arr[i]);
-                    if (diff < minDiff) { minDiff = diff; bestIdx = i; }
-                }
-                return bestIdx;
-            }
-
-            let gridElements = Array.from({length: size}, () => Array(size).fill(null));
-            let grid = Array.from({length: size}, () => Array(size).fill(0));
-
-            function parseNum(txt) {
-                txt = txt.trim();
-                if (!txt) return 0;
-                if (/^\\d+$/.test(txt)) return parseInt(txt, 10);
-                if (/^[A-Za-z]$/.test(txt)) return txt.toUpperCase().charCodeAt(0) - 55;
-                return 0;
-            }
-
-            items.forEach(({el, cx, cy}) => {
-                let r = getIndex(cy, uniqueY);
-                let c = getIndex(cx, uniqueX);
-                gridElements[r][c] = el;
-                if (el.classList.contains('task')) {
-                    let numEl = el.querySelector('.number') || el;
-                    grid[r][c] = parseNum(numEl.innerText);
+            let regEdge = /[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*([hvHV])\\s*([\\d.-]+)/g;
+            let segments = [];
+            let minLen = Infinity;
+            getPathStrings('.pz-l-edge-given .pz-s-region').forEach(d => {
+                let m;
+                while ((m = regEdge.exec(d)) !== null) {
+                    let x = parseFloat(m[1]), y = parseFloat(m[2]), cmd = m[3].toLowerCase(), len = parseFloat(m[4]);
+                    segments.push({ x, y, cmd, len });
+                    if (Math.abs(len) > 5 && Math.abs(len) < minLen) minLen = Math.abs(len);
                 }
             });
 
-            let hasBorders = cells.some(c =>
-                c.classList.contains('bt') || c.classList.contains('bb') ||
-                c.classList.contains('bl') || c.classList.contains('br')
-            );
+            let step = minLen;
+            if (!isFinite(step) || step <= 0) {
+                let xs = Array.from(new Set(textEls.map(t => Math.round(parseFloat(t.getAttribute('x')) * 10) / 10))).sort((a, b) => a - b);
+                for (let i = 1; i < xs.length; i++) {
+                    if (xs[i] - xs[i - 1] > 15 && xs[i] - xs[i - 1] < step) step = xs[i] - xs[i - 1];
+                }
+            }
+
+            let bbox = paperEl.getBBox();
+            let size = Math.round(bbox.width / step);
+            let originX = bbox.x + (bbox.width - size * step) / 2;
+            let originY = bbox.y + (bbox.height - size * step) / 2;
 
             let regions = Array.from({length: size}, () => Array(size).fill(-1));
-            if (!hasBorders) {
+            if (!segments.length) {
                 let box = Math.round(Math.sqrt(size));
                 for (let r = 0; r < size; r++) {
-                    for (let c = 0; c < size; c++) {
-                        regions[r][c] = Math.floor(r / box) * box + Math.floor(c / box);
-                    }
+                    for (let c = 0; c < size; c++) regions[r][c] = Math.floor(r / box) * box + Math.floor(c / box);
                 }
             } else {
+                let hWall = Array.from({length: size + 1}, () => Array(size).fill(false));
+                let vWall = Array.from({length: size}, () => Array(size + 1).fill(false));
+                segments.forEach(({ x, y, cmd, len }) => {
+                    let c0 = Math.round((x - originX) / step), r0 = Math.round((y - originY) / step);
+                    let cnt = Math.round(Math.abs(len) / step), dir = len >= 0 ? 1 : -1;
+                    if (cmd === 'h') {
+                        for (let k = 0; k < cnt; k++) {
+                            let cc = dir > 0 ? c0 + k : c0 - 1 - k;
+                            if (r0 >= 0 && r0 <= size && cc >= 0 && cc < size) hWall[r0][cc] = true;
+                        }
+                    } else if (cmd === 'v') {
+                        for (let k = 0; k < cnt; k++) {
+                            let rr = dir > 0 ? r0 + k : r0 - 1 - k;
+                            if (rr >= 0 && rr < size && c0 >= 0 && c0 <= size) vWall[rr][c0] = true;
+                        }
+                    }
+                });
                 let regionId = 0;
                 for (let r = 0; r < size; r++) {
                     for (let c = 0; c < size; c++) {
@@ -101,30 +92,17 @@ def fetch_sandwich_sudoku(url="https://cn.puzzle-jigsaw-sudoku.com/?size=12"):
                         regions[r][c] = regionId;
                         while (queue.length > 0) {
                             let [cr, cc] = queue.shift();
-                            let curr = gridElements[cr][cc];
-                            if (cr + 1 < size && regions[cr + 1][cc] === -1) {
-                                let next = gridElements[cr + 1][cc];
-                                if (!curr.classList.contains('bb') && !next.classList.contains('bt')) {
-                                    regions[cr + 1][cc] = regionId; queue.push([cr + 1, cc]);
-                                }
+                            if (cr + 1 < size && regions[cr + 1][cc] === -1 && !hWall[cr + 1][cc]) {
+                                regions[cr + 1][cc] = regionId; queue.push([cr + 1, cc]);
                             }
-                            if (cr - 1 >= 0 && regions[cr - 1][cc] === -1) {
-                                let next = gridElements[cr - 1][cc];
-                                if (!curr.classList.contains('bt') && !next.classList.contains('bb')) {
-                                    regions[cr - 1][cc] = regionId; queue.push([cr - 1, cc]);
-                                }
+                            if (cr - 1 >= 0 && regions[cr - 1][cc] === -1 && !hWall[cr][cc]) {
+                                regions[cr - 1][cc] = regionId; queue.push([cr - 1, cc]);
                             }
-                            if (cc + 1 < size && regions[cr][cc + 1] === -1) {
-                                let next = gridElements[cr][cc + 1];
-                                if (!curr.classList.contains('br') && !next.classList.contains('bl')) {
-                                    regions[cr][cc + 1] = regionId; queue.push([cr, cc + 1]);
-                                }
+                            if (cc + 1 < size && regions[cr][cc + 1] === -1 && !vWall[cr][cc + 1]) {
+                                regions[cr][cc + 1] = regionId; queue.push([cr, cc + 1]);
                             }
-                            if (cc - 1 >= 0 && regions[cr][cc - 1] === -1) {
-                                let next = gridElements[cr][cc - 1];
-                                if (!curr.classList.contains('bl') && !next.classList.contains('br')) {
-                                    regions[cr][cc - 1] = regionId; queue.push([cr, cc - 1]);
-                                }
+                            if (cc - 1 >= 0 && regions[cr][cc - 1] === -1 && !vWall[cr][cc]) {
+                                regions[cr][cc - 1] = regionId; queue.push([cr, cc - 1]);
                             }
                         }
                         regionId++;
@@ -132,24 +110,30 @@ def fetch_sandwich_sudoku(url="https://cn.puzzle-jigsaw-sudoku.com/?size=12"):
                 }
             }
 
+            let grid = Array.from({length: size}, () => Array(size).fill(0));
             let row_task = Array(size).fill(null);
             let col_task = Array(size).fill(null);
+            let maxX = originX + size * step, maxY = originY + size * step;
 
-            Array.from(container.querySelectorAll('.sandwichTask')).forEach(el => {
-                let txt = el.innerText.trim();
-                if (!/^\\d+$/.test(txt)) return;
-                let num = parseInt(txt, 10);
-                let rect = el.getBoundingClientRect();
-                let cx = rect.left + rect.width / 2;
-                let cy = rect.top + rect.height / 2;
-                if (cx > maxCellX || cx < minCellX) {
-                    row_task[getIndex(cy, uniqueY)] = num;
-                } else if (cy > maxCellY || cy < minCellY) {
-                    col_task[getIndex(cx, uniqueX)] = num;
+            textEls.forEach(t => {
+                let txt = t.textContent.trim();
+                let num = /^\\d+$/.test(txt) ? parseInt(txt, 10) : (/^[A-Za-z]$/.test(txt) ? txt.toUpperCase().charCodeAt(0) - 55 : NaN);
+                if (isNaN(num)) return;
+
+                let x = parseFloat(t.getAttribute('x')), y = parseFloat(t.getAttribute('y'));
+                if (x >= originX && x <= maxX && y >= originY && y <= maxY) {
+                    let c = Math.floor((x - originX) / step), r = Math.floor((y - originY) / step);
+                    if (r >= 0 && r < size && c >= 0 && c < size) grid[r][c] = num;
+                } else if (x > maxX || x < originX) {
+                    let r = Math.floor((y - originY) / step);
+                    if (r >= 0 && r < size) row_task[r] = num;
+                } else if (y > maxY || y < originY) {
+                    let c = Math.floor((x - originX) / step);
+                    if (c >= 0 && c < size) col_task[c] = num;
                 }
             });
 
-            return { size: size, grid: grid, regions: regions, row_task: row_task, col_task: col_task };
+            return { size, grid, regions, row_task, col_task };
         }""")
 
         browser.close()
@@ -327,7 +311,14 @@ regions = [[0,1,1,1,1,1,1,2,2],[0,1,3,1,3,1,2,2,2],[0,4,3,3,3,3,3,2,2],[0,4,4,3,
 row_task = [17,29,6,22,6,20,15,11,7]
 col_task = [0,22,14,8,20,5,0,27,13]
 
-size,grid,regions,row_task,col_task=fetch_sandwich_sudoku(url="https://cn.puzzle-jigsaw-sudoku.com/?size=12")
+#求解器解不出的每日！
+size = 9
+grid = [[0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,8,0],[0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,9,0],[0,0,0,0,0,0,0,0,0],[0,8,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0],[0,1,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0]]
+regions = [[0,1,1,1,1,1,2,2,2],[0,0,1,1,3,1,2,4,2],[0,0,1,3,3,4,4,4,2],[0,0,3,3,3,4,2,2,2],[0,0,3,3,3,4,4,4,4],[5,5,6,6,6,6,6,6,6],[5,7,7,7,6,6,8,8,8],[5,7,7,7,7,7,7,8,8],[5,5,5,5,5,8,8,8,8]]
+row_task = [12,14,6,23,30,0,2,18,0]
+col_task = [9,30,18,9,14,29,21,0,14]
+
+size,grid,regions,row_task,col_task=fetch_sandwich_sudoku(url="https://www.puzzle-jigsaw-sudoku.com/?size=12")
 
 grid=Grid([[Square(size,(r,c),grid[r][c])for c in range(size)] for r in range(size)])
 

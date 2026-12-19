@@ -26,104 +26,110 @@ class Grid(list):
         else:
             super().__setitem__(key, value)
 
-from playwright.sync_api import sync_playwright
-
 def fetch_shingoki(url="https://www.puzzle-shingoki.com/"):
     """
-    输入信号旗网页链接（支持每日、每周、每月等任意尺寸页面），
-    后台静默抓取并直接返回 (size, white_circles, black_circles)
-    - size: 正方形尺寸 (int)
-    - white_circles: 白圈元组列表 [(r, c, num), ...]
-    - black_circles: 黑圈元组列表 [(r, c, num), ...]
+    新版信号旗无头抓取器（适配 pz-board SVG 引擎）
+    返回 (size, white_circles, black_circles)
     """
-    print(f"正在后台启动无头浏览器抓取信号旗页面: {url} ...")
+    print(f"正在后台抓取信号旗: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
-        page.goto(url)
-
-        # 核心等待：等棋盘所有顶点渲染就绪
-        page.wait_for_selector(".loop-dot")
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-text-given text")
 
         data = page.evaluate("""() => {
-            let dots = Array.from(document.querySelectorAll('.loop-dot'));
+            let paperEl = document.querySelector('.pz-l-paper');
+            let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
 
-            function getPx(el, prop) {
-                let val = el.style[prop];
-                if (val && val.includes('px')) return parseFloat(val);
-                return el.getBoundingClientRect()[prop === 'top' ? 'top' : 'left'];
-            }
-
-            function cluster(values) {
-                values.sort((a, b) => a - b);
+            function getPathStrings(selector) {
                 let res = [];
-                values.forEach(v => {
-                    if (!res.some(existing => Math.abs(existing - v) < 5)) {
-                        res.push(v);
+                document.querySelectorAll(selector).forEach(el => {
+                    if (el.tagName.toLowerCase() === 'path') {
+                        res.push(el.getAttribute('d') || '');
+                    } else {
+                        el.querySelectorAll('path').forEach(p => res.push(p.getAttribute('d') || ''));
                     }
                 });
-                return res.sort((a, b) => a - b);
+                return res;
             }
 
-            let allY = dots.map(d => getPx(d, 'top'));
-            let allX = dots.map(d => getPx(d, 'left'));
-
-            let uniqueY = cluster(allY);
-            let uniqueX = cluster(allX);
-            let size = uniqueY.length;
-
-            function getIndex(val, arr) {
-                let bestIdx = 0, minDiff = 999999;
-                for (let i = 0; i < arr.length; i++) {
-                    let diff = Math.abs(val - arr[i]);
-                    if (diff < minDiff) {
-                        minDiff = diff;
-                        bestIdx = i;
+            function parseCircles(selector) {
+                let res = [];
+                getPathStrings(selector).forEach(d => {
+                    let reg = /[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*a\\s*([\\d.-]+)/g;
+                    let m;
+                    while ((m = reg.exec(d)) !== null) {
+                        res.push({ cx: parseFloat(m[1]) + parseFloat(m[3]), cy: parseFloat(m[2]) });
                     }
-                }
-                return bestIdx;
+                });
+                return res;
             }
 
-            let white_circles = [];
-            let black_circles = [];
+            let whitePts = parseCircles('.pz-l-glyph-given .pz-s-circle-w');
+            let blackPts = parseCircles('.pz-l-glyph-given .pz-s-circle-b');
+            let allPts = whitePts.concat(blackPts);
 
-            dots.forEach(el => {
-                let isWhite = el.classList.contains('dot-white');
-                let isBlack = el.classList.contains('dot-black');
-
-                if (isWhite || isBlack) {
-                    let y_px = getPx(el, 'top');
-                    let x_px = getPx(el, 'left');
-
-                    let r = getIndex(y_px, uniqueY);
-                    let c = getIndex(x_px, uniqueX);
-
-                    let span = el.querySelector('span') || el;
-                    let txt = span ? span.innerText.trim() : "";
-                    let num = (txt !== "" && !isNaN(txt)) ? parseInt(txt) : 0;
-
-                    if (isWhite) {
-                        white_circles.push([r, c, num]);
-                    } else {
-                        black_circles.push([r, c, num]);
-                    }
+            function calcStep(coords) {
+                let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+                let diffs = [];
+                for (let i = 1; i < sorted.length; i++) {
+                    if (sorted[i] - sorted[i - 1] > 8) diffs.push(sorted[i] - sorted[i - 1]);
                 }
+                if (!diffs.length) return 0;
+                let minD = Math.min(...diffs);
+                for (let k = 1; k <= 30; k++) {
+                    let cand = minD / k;
+                    if (cand < 15) break;
+                    if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
+                }
+                return minD;
+            }
+
+            let step = calcStep(allPts.map(p => p.cx)) || calcStep(allPts.map(p => p.cy));
+            let bbox = paperEl.getBBox();
+
+            let sampleX = allPts[0].cx;
+            let modX = ((sampleX - bbox.x) % step + step) % step;
+            let hasHalfMargin = (modX > step * 0.25 && modX < step * 0.75);
+
+            let size = hasHalfMargin ? Math.round(bbox.width / step) : (Math.round(bbox.width / step) + 1);
+            let dot0X = hasHalfMargin
+                ? bbox.x + (bbox.width - size * step) / 2 + step / 2
+                : bbox.x + (bbox.width - (size - 1) * step) / 2;
+            let dot0Y = hasHalfMargin
+                ? bbox.y + (bbox.height - size * step) / 2 + step / 2
+                : bbox.y + (bbox.height - (size - 1) * step) / 2;
+
+            let numMap = {};
+            textEls.forEach(t => {
+                let num = parseInt(t.textContent.trim(), 10);
+                if (isNaN(num)) return;
+                let r = Math.round((parseFloat(t.getAttribute('y')) - dot0Y) / step);
+                let c = Math.round((parseFloat(t.getAttribute('x')) - dot0X) / step);
+                numMap[`${r},${c}`] = num;
             });
 
-            return {
-                size: size,
-                white_circles: white_circles,
-                black_circles: black_circles
-            };
+            let white_circles = whitePts.map(({cx, cy}) => {
+                let r = Math.round((cy - dot0Y) / step), c = Math.round((cx - dot0X) / step);
+                return [r, c, numMap[`${r},${c}`] || 0];
+            });
+            let black_circles = blackPts.map(({cx, cy}) => {
+                let r = Math.round((cy - dot0Y) / step), c = Math.round((cx - dot0X) / step);
+                return [r, c, numMap[`${r},${c}`] || 0];
+            });
+
+            white_circles.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+            black_circles.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+
+            return { size, white_circles, black_circles };
         }""")
 
         browser.close()
-
-        white_circles = [tuple(p) for p in data["white_circles"]]
-        black_circles = [tuple(p) for p in data["black_circles"]]
-
-        print(f"✔ 抓取成功！尺寸: {data['size']}x{data['size']} (白圈: {len(white_circles)}, 黑圈: {len(black_circles)})")
-        return data["size"], white_circles, black_circles
+        white = [tuple(p) for p in data["white_circles"]]
+        black = [tuple(p) for p in data["black_circles"]]
+        print(f"✔ 抓取成功！尺寸: {data['size']}x{data['size']} | 白圈:{len(white)} 黑圈:{len(black)}")
+        return data["size"], white, black
 
 def show_shingoki(size, white_circles, black_circles, grid):
     """
@@ -312,6 +318,11 @@ size = 31
 white_circles = [(0, 7, 6), (0, 15, 15), (1, 3, 2), (1, 8, 2), (1, 11, 2), (1, 25, 10), (2, 17, 2), (2, 18, 3), (2, 20, 2), (2, 25, 5), (3, 9, 3), (3, 15, 3), (3, 27, 5), (4, 7, 2), (5, 2, 4), (5, 8, 3), (5, 18, 2), (6, 1, 2), (6, 4, 2), (6, 12, 3), (6, 23, 2), (7, 26, 2), (7, 29, 3), (8, 23, 2), (8, 25, 2), (8, 30, 3), (9, 4, 2), (9, 12, 3), (9, 16, 3), (9, 19, 2), (9, 26, 2), (10, 5, 2), (10, 8, 2), (10, 21, 3), (11, 0, 4), (11, 2, 2), (11, 7, 3), (11, 12, 3), (11, 22, 2), (12, 1, 2), (12, 9, 6), (13, 5, 3), (13, 8, 3), (13, 10, 5), (13, 19, 3), (13, 25, 4), (14, 5, 2), (14, 15, 2), (16, 18, 2), (16, 19, 5), (16, 25, 5), (17, 21, 3), (17, 26, 2), (18, 3, 7), (19, 4, 2), (19, 7, 2), (19, 18, 2), (20, 12, 2), (20, 14, 2), (20, 25, 2), (21, 3, 3), (21, 10, 3), (21, 20, 4), (21, 28, 9), (22, 19, 2), (23, 17, 2), (23, 21, 5), (23, 29, 10), (24, 9, 2), (24, 11, 2), (24, 23, 3), (25, 5, 3), (25, 10, 2), (25, 13, 3), (25, 27, 3), (26, 18, 2), (26, 24, 7), (26, 25, 5), (27, 3, 3), (27, 22, 2), (28, 0, 3), (28, 5, 5), (28, 8, 2), (29, 23, 2), (29, 25, 2), (30, 19, 3), (30, 28, 3)]
 black_circles = [(0, 5, 5), (1, 1, 2), (1, 10, 3), (1, 13, 2), (1, 15, 3), (1, 30, 2), (2, 1, 2), (2, 3, 3), (2, 6, 3), (2, 21, 4), (3, 2, 2), (3, 6, 3), (3, 10, 3), (3, 20, 3), (3, 22, 2), (4, 26, 2), (4, 27, 2), (4, 28, 3), (5, 7, 2), (5, 12, 4), (5, 20, 5), (5, 29, 2), (6, 5, 4), (6, 11, 4), (6, 14, 4), (6, 16, 4), (6, 21, 2), (6, 25, 2), (7, 0, 2), (7, 1, 2), (7, 7, 2), (7, 10, 3), (7, 13, 3), (7, 24, 2), (8, 2, 3), (8, 14, 2), (8, 18, 4), (8, 19, 3), (9, 5, 3), (9, 11, 3), (9, 22, 2), (10, 14, 2), (10, 25, 2), (10, 27, 2), (10, 29, 3), (11, 11, 4), (11, 16, 2), (11, 24, 2), (11, 27, 6), (12, 3, 2), (12, 4, 3), (12, 6, 2), (12, 7, 4), (12, 16, 6), (12, 21, 3), (12, 30, 3), (14, 0, 3), (14, 4, 3), (14, 11, 4), (14, 13, 5), (14, 18, 4), (14, 19, 5), (14, 22, 3), (14, 23, 2), (15, 12, 5), (15, 19, 6), (15, 20, 5), (15, 25, 7), (16, 6, 3), (16, 7, 2), (16, 8, 2), (16, 22, 2), (16, 24, 6), (17, 13, 4), (17, 30, 5), (18, 5, 2), (18, 11, 3), (18, 14, 2), (18, 15, 5), (18, 16, 6), (18, 18, 3), (18, 24, 2), (18, 30, 14), (19, 1, 3), (19, 10, 2), (19, 12, 3), (19, 25, 5), (19, 29, 12), (20, 2, 7), (20, 5, 5), (20, 10, 4), (20, 22, 5), (20, 27, 3), (21, 1, 4), (21, 8, 2), (21, 11, 3), (21, 13, 2), (21, 17, 2), (21, 19, 3), (21, 24, 2), (22, 0, 5), (22, 15, 7), (22, 27, 5), (23, 4, 3), (23, 13, 5), (23, 18, 2), (23, 22, 4), (24, 5, 6), (24, 6, 6), (24, 7, 5), (24, 12, 4), (24, 16, 2), (25, 1, 5), (25, 3, 3), (25, 14, 2), (25, 15, 2), (25, 20, 6), (25, 21, 5), (26, 0, 6), (26, 11, 2), (27, 7, 3), (27, 9, 2), (27, 12, 2), (27, 13, 2), (27, 27, 4), (28, 11, 3), (28, 13, 6), (29, 1, 6), (29, 10, 3), (29, 17, 2), (29, 20, 3), (29, 22, 2), (30, 7, 3), (30, 14, 2), (30, 15, 2)]
 
+#一个求解器刚好解不掉的日
+size = 31
+white_circles = [(0, 1, 7), (0, 11, 3), (0, 21, 6), (1, 3, 5), (1, 7, 6), (1, 14, 4), (1, 29, 3), (2, 14, 4), (2, 16, 2), (4, 6, 7), (5, 5, 6), (6, 1, 2), (7, 10, 2), (7, 14, 2), (7, 25, 2), (8, 2, 5), (9, 15, 3), (9, 18, 2), (9, 28, 3), (11, 3, 6), (11, 4, 2), (12, 21, 2), (12, 29, 2), (13, 0, 3), (13, 9, 5), (13, 13, 3), (14, 7, 2), (15, 2, 3), (15, 27, 8), (16, 18, 4), (16, 24, 2), (16, 30, 3), (17, 1, 2), (17, 11, 3), (17, 13, 2), (17, 22, 6), (18, 26, 7), (19, 1, 4), (19, 7, 2), (19, 11, 2), (19, 16, 7), (19, 21, 7), (20, 6, 2), (20, 19, 2), (20, 23, 4), (20, 29, 3), (21, 2, 3), (21, 25, 3), (22, 1, 2), (22, 17, 3), (22, 25, 3), (23, 10, 4), (24, 2, 3), (24, 12, 2), (24, 26, 3), (25, 2, 2), (25, 16, 3), (25, 23, 6), (26, 8, 4), (26, 11, 2), (26, 29, 4), (27, 2, 2), (28, 9, 2), (28, 14, 2), (29, 4, 2), (29, 20, 3), (29, 26, 2), (30, 8, 8), (30, 15, 6), (30, 29, 6)]
+black_circles = [(0, 8, 5), (0, 13, 7), (1, 1, 7), (1, 9, 2), (1, 12, 3), (1, 18, 6), (1, 21, 5), (2, 11, 3), (2, 25, 2), (2, 29, 3), (3, 20, 3), (3, 26, 4), (3, 27, 3), (4, 1, 2), (4, 3, 2), (4, 17, 3), (4, 20, 3), (4, 21, 2), (4, 24, 3), (4, 25, 3), (5, 12, 4), (5, 17, 2), (5, 20, 3), (5, 21, 4), (5, 28, 3), (5, 29, 2), (6, 9, 4), (6, 12, 8), (6, 22, 2), (6, 23, 4), (6, 24, 2), (6, 26, 3), (6, 29, 2), (7, 4, 5), (7, 7, 2), (7, 11, 3), (7, 15, 3), (7, 16, 3), (7, 20, 2), (7, 23, 2), (7, 27, 2), (7, 30, 2), (8, 4, 2), (8, 11, 4), (8, 18, 3), (8, 30, 3), (9, 6, 6), (9, 7, 4), (9, 8, 5), (9, 26, 8), (10, 12, 6), (10, 21, 3), (11, 1, 4), (11, 18, 2), (11, 19, 4), (11, 21, 3), (11, 22, 3), (11, 29, 2), (12, 2, 6), (12, 28, 5), (13, 8, 4), (13, 12, 4), (13, 16, 2), (13, 19, 3), (13, 22, 2), (13, 25, 4), (14, 20, 4), (14, 24, 2), (14, 26, 6), (15, 0, 5), (15, 3, 2), (15, 4, 4), (15, 14, 5), (15, 15, 2), (15, 22, 8), (16, 11, 4), (17, 2, 2), (17, 6, 2), (17, 7, 2), (17, 8, 3), (17, 12, 6), (17, 30, 4), (18, 2, 2), (18, 7, 4), (18, 11, 3), (18, 19, 3), (18, 25, 5), (19, 5, 2), (19, 12, 4), (19, 15, 5), (19, 17, 7), (19, 18, 2), (19, 20, 4), (19, 27, 3), (19, 30, 2), (20, 10, 3), (20, 12, 2), (20, 14, 2), (21, 9, 2), (21, 11, 4), (21, 19, 3), (21, 23, 5), (21, 29, 2), (22, 0, 3), (22, 4, 2), (22, 7, 3), (22, 8, 2), (22, 27, 3), (22, 30, 3), (23, 14, 2), (23, 15, 4), (23, 18, 3), (23, 19, 5), (23, 23, 2), (23, 29, 3), (24, 0, 4), (24, 4, 2), (24, 5, 3), (24, 15, 2), (24, 21, 3), (24, 24, 4), (25, 19, 4), (26, 4, 3), (26, 9, 5), (26, 15, 6), (26, 23, 4), (26, 24, 6), (27, 0, 2), (27, 4, 2), (27, 6, 3), (27, 7, 3), (27, 16, 4), (27, 18, 2), (27, 20, 4), (28, 7, 2), (28, 11, 3), (28, 28, 2), (29, 0, 3), (29, 2, 3), (29, 5, 4), (29, 12, 2), (29, 14, 3), (29, 15, 5), (29, 17, 3), (29, 19, 2), (29, 21, 2), (30, 10, 12), (30, 23, 2)]
+
 #周
 size = 36
 white_circles = [(0, 10, 10), (0, 17, 11), (0, 22, 11), (0, 33, 3), (1, 2, 4), (1, 9, 3), (2, 34, 6), (3, 8, 6), (3, 11, 3), (3, 32, 2), (3, 35, 8), (4, 5, 2), (4, 18, 2), (4, 25, 4), (5, 12, 2), (5, 14, 3), (5, 30, 2), (5, 31, 5), (6, 4, 3), (6, 6, 2), (6, 10, 3), (6, 23, 4), (7, 2, 3), (8, 4, 3), (8, 21, 3), (8, 26, 3), (9, 7, 4), (9, 18, 2), (9, 29, 2), (10, 1, 3), (10, 6, 3), (11, 3, 7), (11, 18, 3), (12, 25, 2), (12, 26, 7), (13, 0, 2), (13, 7, 2), (13, 28, 2), (14, 2, 3), (14, 9, 4), (15, 33, 2), (16, 9, 2), (16, 11, 5), (16, 15, 4), (16, 16, 3), (16, 25, 3), (16, 27, 3), (16, 28, 3), (16, 30, 4), (16, 34, 3), (17, 8, 3), (17, 14, 7), (18, 12, 7), (18, 18, 3), (19, 0, 3), (19, 11, 5), (19, 13, 10), (19, 33, 3), (20, 2, 2), (20, 20, 2), (20, 28, 2), (21, 5, 3), (21, 9, 3), (21, 15, 2), (21, 19, 3), (22, 17, 2), (23, 13, 2), (23, 20, 3), (24, 11, 2), (24, 13, 2), (24, 29, 3), (25, 2, 2), (25, 31, 4), (25, 32, 3), (26, 10, 2), (26, 12, 6), (26, 22, 2), (26, 27, 3), (26, 32, 3), (27, 2, 2), (27, 11, 2), (27, 16, 3), (27, 23, 3), (27, 28, 2), (28, 0, 3), (28, 17, 2), (28, 18, 6), (28, 22, 3), (28, 26, 3), (28, 27, 2), (28, 35, 9), (29, 5, 4), (29, 7, 2), (29, 10, 2), (29, 25, 3), (29, 29, 3), (30, 4, 3), (30, 6, 2), (30, 19, 4), (30, 30, 3), (32, 3, 2), (32, 6, 2), (32, 33, 2), (33, 0, 5), (33, 2, 2), (33, 11, 4), (33, 26, 4), (33, 31, 3), (33, 35, 5), (34, 1, 3), (34, 20, 3), (34, 30, 4), (35, 24, 2)]
@@ -322,6 +333,7 @@ size = 41
 white_circles = [(0, 2, 6), (0, 16, 3), (0, 24, 6), (0, 37, 2), (1, 0, 8), (1, 8, 3), (1, 21, 3), (1, 25, 4), (2, 4, 3), (2, 7, 3), (2, 11, 3), (2, 15, 2), (2, 37, 5), (2, 38, 8), (3, 3, 3), (3, 11, 3), (3, 20, 4), (3, 29, 5), (3, 31, 2), (3, 39, 8), (3, 40, 9), (4, 5, 2), (4, 26, 3), (5, 10, 3), (5, 14, 2), (7, 1, 2), (7, 5, 3), (7, 13, 2), (7, 17, 2), (7, 22, 4), (7, 25, 5), (7, 29, 2), (8, 16, 2), (9, 4, 5), (9, 6, 4), (9, 9, 3), (9, 21, 2), (9, 30, 3), (10, 4, 2), (10, 8, 3), (10, 15, 2), (10, 30, 4), (11, 1, 2), (11, 14, 3), (11, 29, 3), (11, 36, 2), (11, 39, 2), (12, 1, 3), (12, 10, 3), (12, 15, 3), (12, 22, 3), (12, 26, 2), (12, 31, 2), (13, 5, 5), (13, 14, 7), (13, 17, 3), (13, 24, 2), (14, 9, 3), (14, 13, 3), (14, 28, 6), (14, 38, 2), (15, 10, 6), (15, 26, 4), (16, 27, 4), (16, 30, 3), (16, 34, 2), (17, 18, 2), (18, 14, 7), (18, 18, 4), (18, 20, 4), (18, 33, 3), (18, 39, 6), (19, 23, 2), (20, 16, 4), (20, 24, 2), (20, 28, 4), (21, 7, 4), (21, 11, 3), (21, 22, 3), (21, 27, 4), (21, 29, 3), (22, 8, 5), (22, 14, 2), (23, 4, 6), (23, 9, 6), (23, 33, 3), (24, 17, 5), (24, 36, 2), (24, 39, 2), (24, 40, 25), (25, 31, 3), (26, 2, 5), (26, 27, 5), (26, 36, 2), (27, 1, 3), (27, 7, 3), (27, 16, 2), (27, 20, 8), (27, 28, 4), (28, 10, 3), (28, 26, 2), (28, 28, 2), (29, 12, 2), (29, 22, 5), (30, 6, 7), (30, 13, 2), (30, 32, 7), (30, 36, 3), (31, 5, 8), (31, 12, 3), (31, 14, 4), (31, 21, 3), (31, 24, 2), (32, 9, 4), (32, 37, 2), (33, 14, 5), (33, 21, 7), (34, 8, 2), (34, 11, 5), (34, 17, 4), (34, 24, 4), (35, 1, 2), (35, 12, 5), (35, 27, 2), (35, 32, 3), (36, 7, 7), (36, 12, 7), (36, 19, 2), (36, 30, 2), (36, 36, 2), (37, 3, 3), (37, 13, 5), (37, 23, 2), (37, 35, 2), (38, 0, 7), (38, 15, 3), (38, 25, 2), (38, 31, 3), (38, 38, 5), (39, 8, 2), (39, 34, 3), (40, 1, 5), (40, 13, 8)]
 black_circles = [(0, 9, 6), (0, 15, 4), (0, 30, 3), (1, 1, 6), (1, 20, 2), (1, 22, 2), (1, 32, 2), (2, 8, 5), (2, 25, 2), (2, 31, 2), (2, 33, 3), (2, 35, 2), (3, 9, 6), (3, 17, 3), (3, 36, 3), (4, 6, 3), (4, 16, 4), (4, 19, 4), (4, 21, 2), (4, 27, 2), (4, 35, 3), (4, 36, 2), (5, 1, 7), (5, 13, 5), (5, 15, 4), (5, 21, 3), (5, 27, 6), (5, 28, 2), (5, 30, 5), (6, 3, 2), (6, 8, 2), (6, 11, 2), (6, 13, 3), (6, 17, 2), (6, 20, 6), (6, 25, 6), (6, 31, 3), (6, 32, 10), (7, 37, 6), (8, 4, 3), (8, 10, 3), (8, 15, 2), (8, 17, 3), (8, 20, 3), (9, 28, 6), (9, 36, 3), (10, 2, 3), (10, 7, 4), (10, 11, 5), (10, 12, 3), (10, 36, 2), (10, 40, 3), (11, 4, 4), (11, 5, 4), (11, 18, 2), (11, 23, 9), (11, 24, 7), (11, 33, 4), (12, 5, 8), (12, 21, 8), (12, 36, 4), (13, 23, 3), (13, 26, 5), (13, 33, 3), (14, 0, 3), (14, 31, 2), (14, 34, 2), (15, 15, 7), (15, 18, 6), (15, 29, 2), (15, 30, 3), (15, 34, 3), (15, 36, 4), (15, 39, 4), (16, 4, 4), (16, 6, 4), (16, 8, 5), (16, 16, 4), (16, 22, 4), (16, 24, 4), (16, 37, 3), (16, 38, 2), (17, 0, 3), (17, 2, 2), (17, 3, 4), (17, 20, 7), (17, 25, 3), (17, 30, 2), (18, 2, 8), (18, 6, 2), (18, 9, 2), (18, 12, 3), (18, 27, 6), (19, 5, 7), (19, 12, 6), (19, 22, 2), (19, 30, 3), (19, 31, 2), (20, 19, 6), (20, 34, 3), (20, 36, 4), (20, 37, 4), (21, 1, 3), (21, 17, 4), (21, 24, 3), (21, 31, 3), (21, 33, 5), (21, 35, 3), (22, 13, 3), (22, 15, 2), (22, 23, 2), (22, 29, 4), (22, 30, 3), (22, 34, 6), (23, 0, 4), (23, 1, 2), (23, 7, 2), (23, 21, 2), (23, 25, 3), (23, 28, 5), (23, 32, 4), (23, 34, 3), (23, 37, 5), (24, 1, 2), (24, 12, 3), (24, 13, 4), (24, 34, 2), (25, 8, 2), (25, 9, 8), (25, 12, 2), (25, 14, 3), (25, 21, 3), (25, 26, 2), (25, 30, 2), (25, 33, 7), (26, 9, 2), (26, 12, 3), (27, 3, 2), (27, 34, 3), (27, 36, 3), (27, 37, 2), (28, 7, 3), (28, 11, 2), (28, 17, 7), (28, 19, 6), (28, 23, 2), (28, 30, 5), (28, 36, 2), (29, 15, 3), (29, 18, 4), (29, 23, 2), (29, 28, 3), (29, 35, 2), (30, 4, 4), (30, 8, 2), (30, 10, 2), (30, 19, 2), (30, 29, 3), (30, 38, 2), (31, 4, 2), (31, 17, 3), (31, 28, 4), (31, 34, 4), (32, 8, 2), (32, 10, 5), (32, 15, 3), (32, 21, 5), (32, 33, 5), (33, 4, 3), (33, 7, 2), (33, 16, 2), (33, 19, 8), (33, 27, 2), (33, 31, 3), (34, 7, 2), (34, 20, 2), (35, 14, 3), (35, 25, 3), (35, 26, 3), (35, 28, 2), (35, 35, 5), (35, 37, 3), (36, 16, 2), (36, 32, 2), (36, 37, 3), (37, 1, 3), (37, 10, 3), (37, 22, 3), (37, 26, 4), (37, 28, 4), (37, 29, 3), (37, 36, 4), (38, 20, 4), (38, 26, 4), (38, 32, 2), (39, 1, 4), (39, 7, 4), (39, 12, 4), (39, 17, 3), (39, 20, 3), (39, 23, 3), (39, 30, 2), (39, 39, 14), (40, 17, 3), (40, 23, 5), (40, 29, 4)]
 
+size, white_circles, black_circles = fetch_shingoki('https://cn.puzzle-shingoki.com/?size=17')
 
 def main(size,white_circles,black_circles):#呃，这一套全是珍珠的，我只是把珍珠的代码复制过来然后把珍珠的独特部分全删了
     #初始化grid，数据结构同数回
@@ -386,7 +398,6 @@ def main(size,white_circles,black_circles):#呃，这一套全是珍珠的，我
             print('?')
             raise UnknownError('出错！')
     effect=1
-    test=0
     #一次性结构
 
     #处理黑白子的边界情况，保证后面不出界（注意这里就已经不考虑边缘一圈0）
@@ -426,8 +437,9 @@ def main(size,white_circles,black_circles):#呃，这一套全是珍珠的，我
                 if p==0:
                     continue
                 if (y+dy*p,x+dx*p) in white_dict:
-                    if p<white_dict[(y+dy*p,x+dx*p)]<number:#这个黑吃得下且距离够
-                        i[d]=[a for a in i[d] if (a<p or a==white_dict[(y+dy*p,x+dx*p)])]
+                    m=white_dict[(y+dy*p,x+dx*p)]
+                    if p<m<number:#这个黑吃得下且距离够
+                        i[d]=[a for a in i[d] if (a<p or a==m)]
                         continue
                     else:#总之这个黑不能吃
                         i[d]=[a for a in i[d] if a<p]
@@ -452,8 +464,6 @@ def main(size,white_circles,black_circles):#呃，这一套全是珍珠的，我
         effect=0
         #独特逻辑：黑·白（信号旗版）：分别探上下左右能走的格数集合，然后进行相加
         for r,i in zip(white_circles,white_excel):
-            if 0:
-                break
             y,x,number=r
             #如果开始前i就都确定好了，那就没必要下去了
             if_end=[len(a)==1 for a in i]
@@ -521,18 +531,11 @@ def main(size,white_circles,black_circles):#呃，这一套全是珍珠的，我
 
 
         for r,i in zip(black_circles,black_excel):
-            if 0:
-                break
             y,x,number=r
             #如果开始前i就都确定好了，那就没必要下去了
             if_end=[len(a)==1 for a in i]
             if all(if_end):
                 continue
-
-            if r==(21,33,5) and test==2:
-                    print('czhdsb1',r,i)
-                    show_shingoki(size, white_circles, black_circles, grid)
-
             #探一下有没有颜色错误
             for d,(dy,dx,dire) in enumerate([(-1,0,'up'),(1,0,'down'),(0,-1,'left'),(0,1,'right')]):
                 yibian=set()
@@ -558,9 +561,6 @@ def main(size,white_circles,black_circles):#呃，这一套全是珍珠的，我
                     asdf1,zxcv1=grid[find_diy(y,x,(dire,p+1))[0]],grid[find_diy(y,x,(dire,p+1))[1]]
                     if asdf==asdf1 and zxcv==zxcv1:#多一个还是行，那最大就不行了
                         i[d].remove(p)
-            if r==(21,33,5) and test==2:
-                    print('czhdsb2',r,i)
-                    show_shingoki(size, white_circles, black_circles, grid)
 
 
             #探好了，现在进入核心！
@@ -580,7 +580,7 @@ def main(size,white_circles,black_circles):#呃，这一套全是珍珠的，我
                 shuzhikeneng=i[1]
                 effect+=modify(*find_diy(y,x,('up',1))[0],grid[find_diy(y,x,('up',1))[1]])#那么上面两格肯定要相同啊
                 effect+=modify(*find_diy(y,x,('down',1))[0],xorint(grid[find_diy(y,x,('down',1))[1]]))#那么下面两格肯定要不同啊
-            elif i[1]==[0]:
+            if i[1]==[0]:
                 shuzhi='up'
                 if 0 in i[0]:
                     i[0].remove(0)
@@ -594,7 +594,7 @@ def main(size,white_circles,black_circles):#呃，这一套全是珍珠的，我
                 shuipingkeneng=i[3]
                 effect+=modify(*find_diy(y,x,('left',1))[0],grid[find_diy(y,x,('left',1))[1]])
                 effect+=modify(*find_diy(y,x,('right',1))[0],xorint(grid[find_diy(y,x,('right',1))[1]]))
-            elif i[3]==[0]:
+            if i[3]==[0]:
                 shuiping='left'
                 if 0 in i[2]:
                     i[2].remove(0)
@@ -603,24 +603,19 @@ def main(size,white_circles,black_circles):#呃，这一套全是珍珠的，我
                 effect+=modify(*find_diy(y,x,('left',1))[0],xorint(grid[find_diy(y,x,('left',1))[1]]))
 
 
-            if r==(21,33,5) and test==2:
-                    print('czhdsb3',r,i)
-                    show_shingoki(size, white_circles, black_circles, grid)
-
-
-            if shuzhi and 1:#依旧采用最小染色！
+            if shuzhi:#依旧采用最小染色
                 yibiandeyanse,lingyibiandeyanse=grid[find_diy(y,x,(shuzhi,1))[0]],grid[find_diy(y,x,(shuzhi,1))[1]]
                 for p in range(1,min(shuzhikeneng)+1):
                     effect+=modify(*find_diy(y,x,(shuzhi,p))[0],yibiandeyanse)
                     effect+=modify(*find_diy(y,x,(shuzhi,p))[1],lingyibiandeyanse)
-                if len(shuzhikeneng)==1 and 1:#已经确定了啊
+                if len(shuzhikeneng)==1:#已经确定了啊
                     effect+=modify(*find_diy(y,x,(shuzhi,p+1))[0],grid[find_diy(y,x,(shuzhi,p+1))[1]])
-            if shuiping and 1:
+            if shuiping:
                 yibiandeyanse,lingyibiandeyanse=grid[find_diy(y,x,(shuiping,1))[0]],grid[find_diy(y,x,(shuiping,1))[1]]
                 for p in range(1,min(shuipingkeneng)+1):
                     effect+=modify(*find_diy(y,x,(shuiping,p))[0],yibiandeyanse)
                     effect+=modify(*find_diy(y,x,(shuiping,p))[1],lingyibiandeyanse)
-                if len(shuipingkeneng)==1 and 1:#已经确定了啊
+                if len(shuipingkeneng)==1:#已经确定了啊
                     effect+=modify(*find_diy(y,x,(shuiping,p+1))[0],grid[find_diy(y,x,(shuiping,p+1))[1]])
                     1
 

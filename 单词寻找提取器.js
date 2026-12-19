@@ -1,52 +1,59 @@
 (function() {
-    // 1. 抓取正方形字母网格 (从 .board-back 或 #game 中提取)
-    let cells = Array.from(document.querySelectorAll('.board-back .cell, #game .cell.selectable'));
-    cells = cells.filter(c => c.getAttribute('data-content') || c.innerText.trim());
+    let letterEls = Array.from(document.querySelectorAll('.pz-l-text-given text.pz-t-wd-letter'));
+    let wordEls = Array.from(document.querySelectorAll('.pz-overlay .word-list > div'));
 
-    cells.sort((a, b) => a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft);
-
-    let rowsMap = new Map();
-    cells.forEach(c => {
-        let top = c.offsetTop;
-        let foundKey = null;
-        for (let k of rowsMap.keys()) {
-            if (Math.abs(k - top) < 5) { foundKey = k; break; }
-        }
-        if (foundKey === null) { foundKey = top; rowsMap.set(foundKey, []); }
-        rowsMap.get(foundKey).push(c);
-    });
-
-    let sortedRowTops = Array.from(rowsMap.keys()).sort((a, b) => a - b);
-    let size = sortedRowTops.length;
-
-    let grid = [];
-    for (let topKey of sortedRowTops) {
-        let rowCells = rowsMap.get(topKey);
-        rowCells.sort((a, b) => a.offsetLeft - b.offsetLeft);
-        let rowData = rowCells.map(c => {
-            let letter = c.getAttribute('data-content') || c.innerText.trim();
-            return letter.toUpperCase();
-        });
-        grid.push(rowData);
+    if (!letterEls.length || !wordEls.length) {
+        console.error("未找到单词寻找字母或单词列表元素！");
+        return;
     }
 
-    // 2. 抓取待搜寻单词列表 (从 .word-list 中提取)
-    let wordEls = Array.from(document.querySelectorAll('.word-list div'));
+    // 1. 聚类所有唯一行 Y 和列 X 坐标
+    function cluster(values) {
+        values.sort((a, b) => a - b);
+        let res = [];
+        values.forEach(v => {
+            if (!res.some(existing => Math.abs(existing - v) < 5)) res.push(v);
+        });
+        return res.sort((a, b) => a - b);
+    }
+
+    let items = letterEls.map(t => ({
+        x: parseFloat(t.getAttribute('x')),
+        y: parseFloat(t.getAttribute('y')),
+        ch: t.textContent.trim().toUpperCase()
+    }));
+
+    let uniqueY = cluster(items.map(it => it.y));
+    let uniqueX = cluster(items.map(it => it.x));
+    let height = uniqueY.length;
+    let width = uniqueX.length;
+
+    function getNearest(val, arr) {
+        let bestIdx = 0, minDiff = 999999;
+        for (let i = 0; i < arr.length; i++) {
+            let diff = Math.abs(val - arr[i]);
+            if (diff < minDiff) { minDiff = diff; bestIdx = i; }
+        }
+        return bestIdx;
+    }
+
+    // 2. 构建字母网格
+    let grid = Array.from({length: height}, () => Array(width).fill(''));
+    items.forEach(({x, y, ch}) => {
+        grid[getNearest(y, uniqueY)][getNearest(x, uniqueX)] = ch;
+    });
+
+    // 3. 构建目标单词字典 { "WORD": [] }
     let target = {};
     wordEls.forEach(el => {
-        let w = el.innerText.trim().toUpperCase();
+        let w = el.textContent.trim().toUpperCase();
         if (w) target[w] = [];
     });
 
-    console.log(`%c✔ 单词寻找抓取成功！尺寸: ${size}x${size} | 单词数量: ${Object.keys(target).length} 个`, "color: green; font-weight: bold;");
-    console.log("前 2 行字母:", grid.slice(0, 2));
-    console.log("单词列表:", Object.keys(target));
-
-    // 3. 复制 Python 规范代码
-    let pyCode = `size = ${size}\n` +
+    let pyCode = `size = ${width}\n` +
                  `grid = ${JSON.stringify(grid)}\n` +
                  `target = ${JSON.stringify(target)}`;
 
     copy(pyCode);
-    console.log("已复制 Python 数据到系统剪贴板！可以直接粘贴使用。");
+    console.log(`%c✔ 新版单词寻找提取成功！尺寸: ${width}x${height} | 共 ${Object.keys(target).length} 个单词`, "color: green; font-weight: bold;");
 })();

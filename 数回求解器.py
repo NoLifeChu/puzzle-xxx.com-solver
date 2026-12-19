@@ -12,68 +12,63 @@ class CloseError(Exception):
 class UnknownError(Exception):
     pass
 
-def fetch_loop(url="https://www.puzzle-loop.com/"):
+def fetch_loop(url="https://www.puzzle-loop.com/?size=13"):
     """
-    输入数回网页链接（支持每日、特殊长方形等任意页面），
-    后台静默抓取并直接返回 (width, height, target)
-    - width: 宽（列数）
-    - height: 高（行数）
-    - target: 2D 矩阵，数字为 0~3，空格为 None
+    新版数回无头抓取器（适配 pz-board SVG 引擎）
+    返回 (width, height, target)
     """
-    print(f"正在后台启动无头浏览器抓取数回页面: {url} ...")
+    print(f"正在后台抓取数回: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
-        page.goto(url)
-
-        # 核心等待：等棋盘所有数字单元格加载就位
-        page.wait_for_selector(".board-back .loop-task-cell")
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-text-given text")
 
         data = page.evaluate("""() => {
-            let cells = Array.from(document.querySelectorAll('.loop-task-cell'));
+            let paperEl = document.querySelector('.pz-l-paper');
+            let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
 
-            // 5px 像素聚类
-            cells.sort((a, b) => a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft);
+            let items = textEls.map(t => ({
+                x: parseFloat(t.getAttribute('x')),
+                y: parseFloat(t.getAttribute('y')),
+                num: parseInt(t.textContent.trim(), 10)
+            })).filter(it => !isNaN(it.x) && !isNaN(it.y) && !isNaN(it.num));
 
-            let rowsMap = new Map();
-            cells.forEach(c => {
-                let top = c.offsetTop;
-                let foundKey = null;
-                for (let k of rowsMap.keys()) {
-                    if (Math.abs(k - top) < 5) {
-                        foundKey = k;
-                        break;
-                    }
+            function calcStep(coords) {
+                let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+                let diffs = [];
+                for (let i = 1; i < sorted.length; i++) {
+                    if (sorted[i] - sorted[i - 1] > 5) diffs.push(sorted[i] - sorted[i - 1]);
                 }
-                if (foundKey === null) {
-                    foundKey = top;
-                    rowsMap.set(foundKey, []);
+                if (!diffs.length) return 0;
+                let minD = Math.min(...diffs);
+                for (let k = 1; k <= 20; k++) {
+                    let cand = minD / k;
+                    if (cand < 8) break;
+                    if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
                 }
-                rowsMap.get(foundKey).push(c);
-            });
-
-            let sortedRowTops = Array.from(rowsMap.keys()).sort((a, b) => a - b);
-            let height = sortedRowTops.length;
-            let width = rowsMap.get(sortedRowTops[0]).length;
-
-            let target = [];
-            for (let topKey of sortedRowTops) {
-                let rowCells = rowsMap.get(topKey);
-                rowCells.sort((a, b) => a.offsetLeft - b.offsetLeft);
-
-                let rowData = [];
-                for (let c of rowCells) {
-                    let txt = c.innerText.trim();
-                    rowData.push(txt !== "" && !isNaN(txt) ? parseInt(txt) : null);
-                }
-                target.push(rowData);
+                return minD;
             }
 
-            return { width: width, height: height, target: target };
+            let step = calcStep(items.map(it => it.x)) || calcStep(items.map(it => it.y));
+            let bbox = paperEl.getBBox();
+            let width = Math.round(bbox.width / step);
+            let height = Math.round(bbox.height / step);
+            let originX = bbox.x + (bbox.width - width * step) / 2;
+            let originY = bbox.y + (bbox.height - height * step) / 2;
+
+            let target = Array.from({length: height}, () => Array(width).fill(null));
+            items.forEach(({x, y, num}) => {
+                let c = Math.floor((x - originX) / step);
+                let r = Math.floor((y - originY) / step);
+                if (r >= 0 && r < height && c >= 0 && c < width) target[r][c] = num;
+            });
+
+            return { width, height, target };
         }""")
 
         browser.close()
-        print(f"✔ 抓取成功！识别尺寸: 宽 {data['width']} x 高 {data['height']}")
+        print(f"✔ 抓取成功！尺寸: {data['width']}x{data['height']}")
         return data["width"], data["height"], data["target"]
 
 def show_slitherlink(width, height, target, grid):
@@ -562,98 +557,99 @@ def main(width, height, target):
         包含：
         1、冲破封锁
         2、防止闭合
+        由于耗时过大，仅作为前面推不动的突破口
         '''
 
-
-        #先只更新liantong，而不做出更改
-        dellist={1}
-        while dellist:
-            dellist=set()
-            for i in range(len(liantong)):#liantong[i][0]为目前连通的内部，liantong[i][1]为目前连通的四边界
-                if i in dellist:
+        if effect==0:
+            #先只更新liantong，而不做出更改
+            dellist={1}
+            while dellist:
+                dellist=set()
+                for i in range(len(liantong)):#liantong[i][0]为目前连通的内部，liantong[i][1]为目前连通的四边界
+                    if i in dellist:
+                        continue
+                    research=liantong[i]
+                    zu=grid[research[0][0][0]][research[0][0][1]]
+                    for j in research[1]:
+                        if grid[j[0]][j[1]]==zu:#合并
+                            #找到j所在的区域
+                            for k in range(len(liantong)):
+                                if i==k or k in dellist:
+                                    continue
+                                if j in liantong[k][0]:
+                                    research[0]=list(set(research[0]+liantong[k][0]))
+                                    research[1]=[p for p in list(set(research[1]+liantong[k][1])) if p not in research[0]]
+                                    dellist.add(k)#k已经被合并进去了
+                                    break
+                
+                dellist=list(dellist)
+                dellist.sort(reverse=True)
+                #倒序删除
+                for i in dellist:
+                    del liantong[i]
+            '''
+            冲破封锁：
+            1、外界-1全部相反，只有一个未知，则这个未知被同化（最主要）
+            2、外界全部独立相同，被同化
+            3、外界全部相反，报错
+            '''
+            for i in liantong:
+                kind=set(map(lambda x:grid[x[0]][x[1]],i[1]))
+                if len(kind)>2:#太杂了
                     continue
-                research=liantong[i]
-                zu=grid[research[0][0][0]][research[0][0][1]]
-                for j in research[1]:
-                    if grid[j[0]][j[1]]==zu:#合并
-                        #找到j所在的区域
-                        for k in range(len(liantong)):
-                            if i==k or k in dellist:
-                                continue
-                            if j in liantong[k][0]:
-                                research[0]=list(set(research[0]+liantong[k][0]))
-                                research[1]=[p for p in list(set(research[1]+liantong[k][1])) if p not in research[0]]
-                                dellist.add(k)#k已经被合并进去了
+                zu=grid[i[0][0][0]][i[0][0][1]]
+                if len(kind)==1 and next(iter(kind))!=zu:#外界全同？
+                    #首先，如果已经全部完成了，那就没这一步了，否则会报错
+                    win=1
+                    for y, x in product(range(height), range(width)):
+                        if int(grid[y][x])!=0:
+                            win=0
+                    if win:
+                        break
+                    effect+=modify(i[0][0][0],i[1][1][1],next(iter(kind)))
+                else:#len==2，触发规则1：统计外圈和zu相反的个数
+                    situation=None#故技重施
+                    for j in i[1]:#j是外围的每一个坐标
+                        if grid[j[0]][j[1]]!=xorint(zu):
+                            if situation is None:
+                                situation=j
+                            else:
+                                situation=None
                                 break
-            
-            dellist=list(dellist)
-            dellist.sort(reverse=True)
-            #倒序删除
-            for i in dellist:
-                del liantong[i]
-        '''
-        冲破封锁：
-        1、外界-1全部相反，只有一个未知，则这个未知被同化（最主要）
-        2、外界全部独立相同，被同化
-        3、外界全部相反，报错
-        '''
-        for i in liantong:
-            kind=set(map(lambda x:grid[x[0]][x[1]],i[1]))
-            if len(kind)>2:#太杂了
-                continue
-            zu=grid[i[0][0][0]][i[0][0][1]]
-            if len(kind)==1 and next(iter(kind))!=zu:#外界全同？
-                #首先，如果已经全部完成了，那就没这一步了，否则会报错
-                win=1
-                for y, x in product(range(height), range(width)):
-                    if int(grid[y][x])!=0:
-                        win=0
-                if win:
-                    break
-                effect+=modify(i[0][0][0],i[1][1][1],next(iter(kind)))
-            else:#len==2，触发规则1：统计外圈和zu相反的个数
-                situation=None#故技重施
-                for j in i[1]:#j是外围的每一个坐标
-                    if grid[j[0]][j[1]]!=xorint(zu):
-                        if situation is None:
-                            situation=j
-                        else:
-                            situation=None
-                            break
-                if situation is not None:
-                    effect+=modify(situation[0],situation[1],zu)
-        '''
-        防止闭合：
-        只考察0，把所有0去掉后剩余格子显然应该连通
-        若将剩余非0.5格子中去掉一个，不再连通，说明这个去掉的格子是重要的枢纽格，只能是0.5
-        '''
-        #生成所有除0以外格子集合
-        gezi_except_0=set()
-        for y, x in product(range(height), range(width)):
-            if grid[y][x]!=0:
-                gezi_except_0.add((y,x))
-        for i in gezi_except_0:#遍历每一个0.5以外元素，i是禁忌元素
-            if grid[i[0]][i[1]]==0.5:
-                continue
+                    if situation is not None:
+                        effect+=modify(situation[0],situation[1],zu)
+            '''
+            防止闭合：
+            只考察0，把所有0去掉后剩余格子显然应该连通
+            若将剩余非0.5格子中去掉一个，不再连通，说明这个去掉的格子是重要的枢纽格，只能是0.5
+            '''
+            #生成所有除0以外格子集合
+            gezi_except_0=set()
+            for y, x in product(range(height), range(width)):
+                if grid[y][x]!=0:
+                    gezi_except_0.add((y,x))
+            for i in gezi_except_0:#遍历每一个0.5以外元素，i是禁忌元素
+                if grid[i[0]][i[1]]==0.5:
+                    continue
 
-            # 剪枝 1：有效邻居太少的不可能是割点
-            ne_valid = [nb for nb in find_neig4(*i) if nb in gezi_except_0]
-            if len(ne_valid) <= 1:
-                continue
-            # 找到起点 (避开被抠掉的 i)
-            start = ne_valid[0]
+                # 剪枝 1：有效邻居太少的不可能是割点
+                ne_valid = [nb for nb in find_neig4(*i) if nb in gezi_except_0]
+                if len(ne_valid) <= 1:
+                    continue
+                # 找到起点 (避开被抠掉的 i)
+                start = ne_valid[0]
 
-            # 剪枝 2：快速测试它的几个邻居之间能否绕开 i 互相连通
-            stack = [start]
-            flood = {start}
-            while stack:
-                curr = stack.pop()
-                for j in find_neig4(*curr):
-                    if j in gezi_except_0 and j not in flood and j != i:
-                        flood.add(j)
-                        stack.append(j)
-            if len(flood)<len(gezi_except_0)-1:
-                effect+=modify(i[0],i[1],0.5)
+                # 剪枝 2：快速测试它的几个邻居之间能否绕开 i 互相连通
+                stack = [start]
+                flood = {start}
+                while stack:
+                    curr = stack.pop()
+                    for j in find_neig4(*curr):
+                        if j in gezi_except_0 and j not in flood and j != i:
+                            flood.add(j)
+                            stack.append(j)
+                if len(flood)<len(gezi_except_0)-1:
+                    effect+=modify(i[0],i[1],0.5)
 
 
 
@@ -671,15 +667,25 @@ def main(width, height, target):
         if p[z]==1:
             grid[y][x]=-1
     
-    return width,height,target1,grid
+    return width,height,target,grid
 
-
-#width, height, target = fetch_loop()
-
-
+#一个每日挑战
 width = 30
 height = 30
 target = [[None,3,2,2,3,1,2,1,None,None,None,3,3,None,None,None,1,None,1,1,2,None,3,None,None,None,None,None,None,None],[None,None,None,None,None,None,None,None,3,2,2,0,None,2,3,1,None,None,3,None,None,2,None,2,None,3,None,None,2,None],[None,3,2,2,None,2,None,None,None,1,3,None,3,None,None,None,None,1,None,None,3,None,None,None,None,None,None,None,2,None],[None,None,1,None,None,None,2,1,1,None,None,None,None,None,2,3,None,1,None,None,None,None,3,None,None,0,None,1,0,2],[1,2,None,2,2,None,None,None,None,3,2,2,None,2,1,None,None,None,None,2,None,None,3,None,None,0,None,1,None,3],[1,2,None,2,None,None,1,None,None,2,1,1,None,None,2,3,None,2,None,None,3,2,3,None,None,None,None,3,2,None],[2,2,None,2,2,2,None,2,1,2,None,3,None,None,None,None,2,3,None,3,1,None,None,None,None,1,1,3,None,None],[None,None,2,2,None,3,2,None,None,None,None,None,None,None,None,2,3,None,None,None,1,1,None,None,None,None,None,None,1,None],[3,None,None,None,3,2,None,None,None,2,None,2,None,1,None,None,None,2,None,3,1,None,0,None,None,None,None,1,None,3],[None,None,None,None,None,2,3,None,None,0,3,None,None,2,None,None,None,2,None,1,2,None,1,None,None,None,1,None,None,None],[3,3,None,3,None,3,None,0,3,None,2,1,None,3,1,1,None,3,None,3,None,None,None,None,1,1,None,2,None,None],[2,None,3,None,2,None,None,None,3,1,2,None,1,3,None,None,2,None,None,None,2,1,None,None,None,3,None,2,1,None],[None,None,None,None,None,None,3,None,None,None,None,None,None,2,None,None,None,None,None,2,3,1,2,None,None,2,None,None,1,1],[None,None,None,None,None,0,None,1,1,0,2,1,None,None,None,None,3,2,None,None,None,None,None,2,None,2,1,1,None,1],[2,None,None,2,None,1,None,None,1,2,3,2,2,None,1,None,0,None,None,None,None,None,2,None,2,None,None,None,2,3],[3,None,1,1,None,None,None,None,None,2,1,2,None,None,3,None,None,2,None,3,None,None,None,None,2,2,1,None,2,2],[None,None,3,2,None,None,2,None,1,2,2,2,2,None,1,None,None,1,2,None,3,None,3,1,2,1,1,None,None,2],[None,2,None,1,2,None,2,3,3,None,2,2,2,2,2,None,2,None,2,None,None,None,None,None,1,None,None,None,None,2],[None,1,3,2,None,None,None,1,2,2,2,None,1,None,None,2,3,None,None,None,1,1,2,2,None,None,2,1,3,3],[None,None,None,None,3,None,None,None,None,2,None,3,None,None,3,None,None,None,2,2,None,None,None,None,2,None,None,1,None,None],[2,None,3,None,None,2,3,2,2,3,3,1,None,None,None,3,3,2,2,None,None,None,2,None,None,None,None,None,None,2],[3,None,1,None,1,0,None,None,1,1,2,0,1,None,2,None,None,None,None,None,None,3,None,2,None,None,None,1,2,3],[None,1,3,None,1,0,2,None,2,None,None,2,None,None,3,None,None,3,1,3,None,None,2,1,None,None,2,3,None,None],[None,None,3,None,None,1,3,None,2,None,2,1,2,None,None,1,None,None,None,None,2,2,None,None,2,None,None,2,2,None],[2,3,None,None,None,None,None,None,None,None,2,2,None,None,None,1,1,None,None,2,None,None,1,None,None,2,2,3,2,None],[2,2,2,None,None,3,None,None,None,2,None,2,2,1,None,None,None,1,None,1,None,None,3,None,3,None,None,None,None,None],[None,None,None,None,None,None,2,None,2,2,None,None,None,2,None,None,None,None,None,None,3,2,None,1,3,2,2,None,None,None],[None,None,3,3,2,None,None,1,2,2,2,None,None,2,None,None,None,None,3,None,None,2,None,None,None,1,1,None,None,3],[1,None,None,2,None,None,None,None,2,None,None,None,1,0,2,1,1,None,1,None,None,None,2,None,3,1,1,1,None,2],[None,3,3,None,None,2,2,1,None,None,1,None,None,None,None,1,None,None,None,None,None,None,3,2,None,3,None,None,1,2]]
+
+#一个每周挑战
+width = 30
+height = 40
+target = [[None,None,None,3,2,None,2,None,None,3,2,2,None,None,None,None,1,None,2,0,2,None,None,2,None,3,None,None,None,None],[2,None,2,None,None,None,2,3,2,3,None,3,2,None,None,None,None,1,3,None,None,1,None,2,None,None,3,2,None,1],[3,1,None,None,2,None,3,2,0,3,None,None,None,None,None,2,None,None,3,None,None,3,2,1,None,1,2,None,None,None],[None,1,None,None,1,None,None,None,None,None,1,None,None,2,0,2,3,None,2,None,None,2,None,3,None,None,2,2,None,3],[None,2,3,3,2,None,2,3,None,2,None,None,1,None,2,None,2,1,None,None,None,3,None,None,None,None,2,1,None,2],[None,None,None,None,None,2,1,None,None,2,None,None,None,None,1,1,2,None,1,3,2,2,1,2,1,None,None,2,None,3],[None,None,2,None,None,None,3,3,1,2,None,None,None,None,3,None,None,None,None,None,None,None,2,None,None,None,2,None,None,2],[2,None,None,3,2,3,0,None,None,None,None,None,None,1,1,3,None,3,1,None,None,3,None,2,3,1,2,None,None,2],[None,None,None,None,1,None,2,None,None,1,2,1,None,None,2,None,None,None,3,None,1,2,2,None,None,2,None,1,1,3],[None,3,None,None,None,None,1,2,None,None,3,2,2,None,None,3,None,2,2,1,2,2,None,None,None,None,1,3,3,2],[None,2,2,None,None,2,3,1,1,None,None,2,2,3,None,2,1,1,3,1,2,None,None,2,0,3,2,None,1,None],[None,None,0,2,2,None,None,None,2,3,3,3,2,1,1,3,1,2,None,None,3,2,None,1,1,None,None,None,None,None],[None,None,3,3,2,None,None,2,None,1,None,1,2,None,None,None,3,2,2,None,1,None,None,None,None,None,2,1,2,2],[2,1,2,None,3,None,2,2,2,3,None,2,None,2,3,1,None,None,None,0,None,None,2,None,1,None,None,2,None,None],[None,1,2,None,1,None,None,None,None,1,None,1,2,None,1,2,3,3,1,2,None,None,3,None,None,2,2,None,None,None],[None,2,2,2,2,None,None,1,None,2,None,1,None,None,3,None,1,1,None,3,None,None,2,2,3,1,None,None,3,None],[None,None,None,2,None,3,3,3,None,1,1,None,None,2,1,None,None,None,1,2,None,3,1,0,3,None,2,2,2,None],[None,2,1,None,1,None,None,2,1,3,None,None,None,2,2,1,None,None,None,None,None,3,None,None,None,2,None,2,2,None],[None,1,1,None,None,None,3,None,None,2,None,1,None,None,None,2,2,None,2,None,None,None,2,None,None,None,None,2,None,None],[None,None,3,2,3,1,3,None,2,1,None,None,1,3,2,3,2,3,1,2,None,None,2,2,None,1,2,3,None,2],[None,2,None,1,None,1,2,0,3,None,3,None,None,3,1,None,1,None,None,None,None,None,None,3,None,None,None,2,None,3],[None,None,2,1,None,2,None,1,None,1,1,None,None,None,None,None,None,None,3,2,None,3,2,None,2,None,None,None,None,2],[None,3,3,2,None,None,None,1,None,None,None,1,None,None,None,None,None,1,None,2,2,2,None,None,None,None,None,None,None,2],[1,None,None,3,None,None,None,None,2,1,None,1,2,None,None,None,None,0,None,None,1,None,2,None,1,1,2,3,2,1],[2,3,None,None,None,None,3,2,None,None,2,2,None,3,2,None,None,2,None,None,None,2,None,None,2,1,None,2,None,3],[None,3,None,None,2,None,None,None,2,1,None,1,None,2,0,None,None,0,None,None,None,None,None,None,3,2,None,None,None,3],[2,None,None,None,1,None,2,2,2,0,3,None,None,None,None,None,None,1,None,2,None,2,3,2,2,1,None,2,None,2],[3,None,None,3,None,None,3,None,None,None,None,None,2,None,2,None,2,2,None,None,2,2,None,None,None,None,None,2,2,2],[2,None,2,2,1,2,None,None,None,1,3,3,None,None,None,None,None,3,None,None,None,None,None,1,3,2,None,2,None,None],[None,None,None,None,2,None,None,None,0,None,None,1,2,3,1,3,None,2,2,2,None,None,None,None,None,None,2,None,None,None],[None,2,None,None,2,2,3,1,None,None,3,2,2,None,None,None,None,3,2,None,2,None,3,None,2,2,3,None,None,None],[2,2,3,3,2,None,None,2,3,0,2,None,2,None,None,2,0,2,3,2,3,2,3,1,3,None,None,2,3,2],[3,2,None,None,2,2,None,1,None,None,3,None,2,None,1,3,None,None,None,None,1,2,1,None,None,None,None,2,None,2],[2,None,None,None,None,None,None,2,None,2,0,None,None,None,None,2,None,3,None,None,None,3,None,0,None,1,None,None,2,3],[None,None,None,2,1,2,None,None,2,2,1,None,None,None,None,1,None,2,1,None,None,1,None,None,None,1,2,None,None,None],[None,None,2,1,2,None,None,2,None,2,None,None,1,3,2,3,None,2,2,1,None,2,None,None,2,None,2,2,2,None],[None,None,None,2,None,3,2,1,2,3,None,None,2,None,1,None,None,0,2,None,None,1,None,3,None,1,None,None,2,None],[None,None,3,1,None,1,3,2,2,1,None,1,None,None,3,2,None,None,2,None,None,2,3,1,None,2,None,None,1,None],[2,1,3,None,None,1,2,None,None,2,None,None,2,1,None,2,None,2,None,2,3,None,2,None,None,2,None,None,3,None],[None,2,2,None,None,2,3,None,None,None,None,None,None,None,3,2,None,None,None,2,1,None,None,None,None,None,None,None,None,None]]
+
+#一个每月挑战，目前无法解决
+width = 40
+height = 50
+target = [[3,None,None,None,3,None,3,None,None,None,None,3,2,None,2,2,None,None,None,2,2,1,None,None,3,None,3,None,None,None,None,None,2,None,None,2,None,2,3,1],[None,3,None,3,None,1,None,None,None,None,2,None,None,None,None,None,2,None,None,None,1,None,None,3,None,None,None,None,None,None,1,2,1,None,None,2,2,None,None,2],[2,2,1,1,None,None,2,None,3,1,None,None,None,2,None,None,None,None,2,2,None,3,2,3,None,None,None,3,None,1,None,2,None,1,2,None,0,None,None,None],[1,2,None,None,None,None,3,None,2,2,None,None,None,3,2,1,1,2,None,None,None,1,2,None,None,None,None,0,2,None,3,None,None,1,2,None,None,3,None,3],[None,None,None,None,None,None,1,2,None,1,1,None,None,1,None,None,None,3,None,None,None,2,None,None,2,None,3,2,3,2,None,2,None,1,0,None,None,1,1,None],[None,1,2,None,2,None,None,None,3,None,None,None,None,3,None,3,None,2,1,None,None,2,2,None,None,None,None,2,None,None,1,None,None,None,1,2,None,None,2,2],[None,None,3,1,2,None,2,None,1,2,2,1,None,1,None,None,3,1,None,None,0,1,None,2,None,None,1,2,1,None,None,1,2,None,3,None,None,2,None,None],[3,2,2,1,None,2,1,3,None,None,1,2,None,None,2,None,2,None,2,None,None,2,2,None,None,2,None,3,None,None,2,None,3,1,None,None,None,None,None,3],[None,None,None,2,1,2,None,None,3,None,None,None,None,None,3,2,2,2,0,2,None,3,2,3,None,2,2,None,None,None,3,None,2,None,2,1,2,None,None,2],[3,None,1,None,None,None,2,1,None,1,None,2,None,None,None,None,1,None,None,None,None,None,2,None,None,2,None,3,2,None,None,None,None,3,None,3,2,2,None,None],[None,3,None,3,1,None,None,None,None,3,None,None,3,None,None,None,3,2,1,None,None,None,3,None,None,3,None,None,2,3,None,None,2,None,None,2,None,2,2,3],[None,2,None,None,1,3,None,None,None,None,2,0,None,None,None,None,None,None,2,2,2,1,None,None,2,3,None,None,3,None,None,None,None,None,2,None,None,1,None,3],[None,1,None,None,2,None,None,2,1,None,2,1,2,2,None,None,None,None,None,None,3,None,1,2,None,None,None,1,1,1,3,2,None,None,None,None,None,2,None,2],[3,None,2,2,1,None,None,None,None,None,None,None,None,None,None,None,2,None,None,0,None,1,1,None,2,None,1,1,None,None,2,None,None,None,2,None,2,2,None,None],[None,3,None,3,2,None,None,None,None,3,2,None,None,None,0,2,None,3,None,2,None,1,0,2,None,2,None,2,None,2,1,3,1,None,None,1,None,1,None,None],[2,None,None,None,2,None,2,1,2,None,1,None,None,2,0,None,None,None,None,None,None,None,2,None,None,1,None,1,None,None,None,None,1,3,None,2,None,2,1,2],[1,None,None,2,None,3,None,None,3,2,None,None,None,None,None,None,3,None,2,None,None,1,None,None,3,2,None,None,None,2,2,None,None,None,None,2,None,2,None,3],[None,None,3,None,3,None,None,2,2,2,None,1,None,2,2,None,2,None,1,0,3,None,None,None,None,None,None,2,1,None,None,2,None,None,None,None,2,None,None,None],[None,1,None,None,None,2,None,None,None,1,None,None,2,None,2,None,None,None,None,2,3,None,3,2,1,2,2,None,None,3,None,None,1,None,2,None,None,1,None,None],[2,None,3,None,2,2,None,3,1,None,None,None,1,None,2,None,None,None,None,2,1,None,None,3,2,None,None,None,None,1,None,None,2,None,2,2,1,2,3,2],[1,None,None,2,3,1,3,None,None,2,1,None,1,3,2,None,1,None,None,None,None,1,None,None,None,2,3,None,3,None,3,None,1,2,2,None,None,1,1,3],[None,2,None,None,2,None,None,None,None,None,3,None,1,None,None,3,None,3,None,None,None,None,None,2,None,2,2,2,1,1,None,None,None,None,None,2,None,2,None,3],[None,None,2,None,None,1,None,2,3,None,None,None,None,3,None,1,None,0,None,3,None,1,None,None,1,1,None,None,None,None,None,2,1,1,2,1,2,None,None,None],[None,None,0,None,2,1,None,None,1,3,None,None,3,None,None,2,1,None,None,2,2,3,None,None,None,None,2,None,None,2,None,None,2,None,2,None,None,None,None,2],[None,0,2,3,None,None,3,None,None,None,None,1,None,None,2,None,None,None,None,2,1,None,None,1,None,None,None,2,None,1,None,None,2,None,2,None,2,3,None,1],[1,None,2,None,None,2,1,None,None,None,1,None,3,None,None,None,2,None,None,None,1,None,None,0,None,2,None,1,None,0,None,1,None,1,None,None,None,2,1,None],[2,None,None,2,None,None,2,None,None,1,None,None,2,None,None,None,2,None,None,None,None,1,2,2,3,None,2,None,None,None,None,None,2,None,2,None,None,None,1,1],[None,None,None,1,None,1,None,None,None,1,None,2,2,2,1,2,1,2,None,None,None,None,2,3,1,None,None,None,1,None,None,None,3,None,None,None,3,None,None,2],[2,None,3,2,None,0,1,None,1,2,2,2,2,None,2,2,None,3,1,2,1,None,None,None,2,2,2,3,None,1,None,None,1,None,2,1,2,None,None,2],[None,2,2,None,None,None,3,None,None,None,None,2,0,None,2,2,None,None,1,None,None,None,3,None,None,None,2,1,None,3,None,2,None,2,3,None,None,None,None,3],[None,2,None,3,2,None,2,None,1,2,None,None,None,None,None,None,2,None,None,None,None,None,None,None,None,3,2,None,None,2,None,None,2,0,None,None,2,None,3,None],[None,3,None,None,None,None,None,None,None,0,1,None,2,None,3,None,None,2,None,1,None,2,1,2,None,None,2,None,None,2,None,1,1,None,2,2,3,1,None,None],[None,None,2,None,3,None,None,2,None,1,1,None,None,1,1,3,None,None,None,2,None,None,None,3,2,2,None,1,None,None,2,2,None,None,None,2,None,None,3,None],[2,None,None,None,1,None,None,None,2,None,None,3,None,None,None,3,None,2,2,0,None,None,None,None,None,None,1,2,None,3,None,None,None,2,2,1,None,None,None,2],[None,None,3,None,2,None,2,None,None,None,None,None,None,0,None,3,1,2,2,None,1,1,3,0,2,2,None,None,None,None,2,None,None,None,None,None,None,None,None,None],[None,2,2,None,1,2,None,1,0,1,2,None,None,2,3,None,None,None,None,None,None,None,None,None,3,None,None,None,None,2,None,None,3,2,1,2,None,3,0,None],[3,None,None,None,None,3,None,1,1,None,1,None,None,1,None,1,None,None,None,2,0,None,None,None,None,1,2,2,2,None,None,1,None,None,2,None,None,None,None,3],[2,3,None,None,2,0,None,None,None,3,1,2,1,None,None,1,None,None,2,None,None,None,3,None,3,1,None,None,1,None,None,None,None,2,None,None,None,2,None,None],[2,None,None,None,None,1,None,1,None,None,None,None,None,3,None,3,3,None,None,None,1,None,None,2,2,None,None,2,None,2,None,1,3,None,2,None,3,None,None,None],[3,2,None,None,2,2,None,2,None,2,None,1,2,None,None,None,2,1,3,None,3,None,None,None,1,None,None,3,None,None,None,2,1,3,None,None,None,None,None,3],[None,None,1,None,None,None,2,3,1,None,None,None,None,None,None,None,1,None,None,1,None,None,2,2,3,None,1,1,3,1,None,None,1,None,None,3,None,3,2,2],[3,None,1,None,2,1,None,None,None,None,None,1,None,2,None,None,None,1,3,None,None,None,2,None,None,1,None,None,None,None,3,None,None,None,None,1,2,None,2,3],[2,None,2,3,None,1,None,2,2,None,None,0,None,None,3,2,2,2,None,0,None,None,None,None,1,None,2,None,None,2,None,2,None,None,2,None,2,1,None,2],[3,None,None,None,2,None,None,0,None,2,None,None,None,0,None,None,None,None,3,None,None,None,None,3,None,None,None,2,None,1,2,None,3,None,1,1,None,2,None,None],[None,None,3,2,2,None,3,None,1,None,None,2,1,None,None,3,None,3,1,None,None,None,1,1,2,None,None,2,2,None,None,2,1,None,None,2,None,1,None,None],[3,2,2,None,None,None,None,None,None,None,None,None,1,2,None,3,None,1,None,2,None,None,None,None,None,None,2,1,2,1,None,2,None,None,None,None,None,None,3,3],[1,2,None,None,2,None,None,1,None,3,2,3,None,None,None,2,None,2,None,None,None,None,1,None,2,2,3,2,3,None,None,None,1,None,None,1,None,1,0,None],[2,None,2,2,1,None,0,2,None,1,None,1,3,None,None,None,None,None,3,None,3,None,None,3,1,None,2,None,None,3,1,None,2,None,None,2,None,2,1,None],[None,None,2,1,None,None,None,None,1,1,None,2,None,None,3,None,None,2,3,None,None,None,2,None,None,None,2,None,None,None,None,1,None,1,2,None,None,None,None,None],[1,None,3,2,None,1,None,None,None,None,None,None,1,None,None,1,None,2,None,3,None,None,3,2,None,None,3,1,None,None,None,3,None,3,None,3,None,None,3,3]]
+
+
+width, height, target = fetch_loop('https://www.puzzle-loop.com/?size=13')
 
 width,height,target,grid=main(width,height,target)
 

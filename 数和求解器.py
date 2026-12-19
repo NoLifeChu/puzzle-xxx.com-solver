@@ -1,93 +1,208 @@
 from itertools import permutations
 import tkinter as tk
 from playwright.sync_api import sync_playwright
-#抓取网页链接
+
+
 def fetch_kakuro(url="https://www.puzzle-kakuro.com/"):
     """
-    输入数和网页链接（支持每日、每周、每月等任意尺寸页面），
-    后台静默抓取并直接返回 (height, width, grid)
+    新版数和无头抓取器（适配 pz-board SVG 引擎）
+    返回 (height, width, grid)
+    - None: 纯黑死墙
+    - 0: 有效可填白格
+    - [v, h]: 线索格（v: 竖直向下和, h: 水平向右和）
     """
-    print(f"正在后台启动无头浏览器抓取数和页面: {url} ...")
+    print(f"正在后台抓取数和: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
-        page.goto(url)
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-text-given text")
 
-        # 核心等待：等棋盘所有格子渲染就位
-        page.wait_for_selector(".cell.selectable")
-
-        # 将经过实战验证的绝对坐标归一化脚本注入后台浏览器
         data = page.evaluate("""() => {
-            let cells = Array.from(document.querySelectorAll('.cell.selectable'));
+            let paperEl = document.querySelector('.pz-l-paper');
+            let fillEl = document.querySelector('.pz-l-fill-given');
+            let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
 
-            // 1. 按照物理像素坐标聚类成行 (5px 容差防抖动)
-            cells.sort((a, b) => a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft);
+            let fillPath = fillEl ? Array.from(fillEl.querySelectorAll('path')).map(p => p.getAttribute('d') || '').join(' ') : '';
+            let regRect = /[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*h\\s*([\\d.-]+)\\s*v\\s*([\\d.-]+)/g;
+            let rects = [];
+            let m;
 
-            let rowsMap = new Map();
-            cells.forEach(c => {
-                let top = c.offsetTop;
-                let foundKey = null;
-                for (let k of rowsMap.keys()) {
-                    if (Math.abs(k - top) < 5) {
-                        foundKey = k;
-                        break;
-                    }
+            while ((m = regRect.exec(fillPath)) !== null) {
+                let x = parseFloat(m[1]), y = parseFloat(m[2]);
+                let w = parseFloat(m[3]), h = parseFloat(m[4]);
+                if (w > 15 && h > 15) rects.push({ cx: x + w / 2, cy: y + h / 2 });
+            }
+
+            function calcStep(coords) {
+                let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+                let diffs = [];
+                for (let i = 1; i < sorted.length; i++) {
+                    if (sorted[i] - sorted[i - 1] > 5) diffs.push(sorted[i] - sorted[i - 1]);
                 }
-                if (foundKey === null) {
-                    foundKey = top;
-                    rowsMap.set(foundKey, []);
+                if (!diffs.length) return 0;
+                let minD = Math.min(...diffs);
+                for (let k = 1; k <= 10; k++) {
+                    let cand = minD / k;
+                    if (cand < 8) break;
+                    if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
                 }
-                rowsMap.get(foundKey).push(c);
+                return minD;
+            }
+
+            let step = calcStep(rects.map(r => r.cx)) || calcStep(textEls.map(t => parseFloat(t.getAttribute('x'))));
+            let bbox = paperEl.getBBox();
+            let width = Math.round(bbox.width / step);
+            let height = Math.round(bbox.height / step);
+            let originX = bbox.x + (bbox.width - width * step) / 2;
+            let originY = bbox.y + (bbox.height - height * step) / 2;
+
+            let hasFill = Array.from({length: height}, () => Array(width).fill(false));
+            rects.forEach(({cx, cy}) => {
+                let c = Math.floor((cx - originX) / step);
+                let r = Math.floor((cy - originY) / step);
+                if (r >= 0 && r < height && c >= 0 && c < width) hasFill[r][c] = true;
             });
 
-            let sortedRowTops = Array.from(rowsMap.keys()).sort((a, b) => a - b);
-            let height = sortedRowTops.length;
-            let width = rowsMap.get(sortedRowTops[0]).length;
+            let clueMap = Array.from({length: height}, () => Array(width).fill(null));
+            let sampleClueCoord = null;
 
-            // 2. 逐格提取类型
+            textEls.forEach(t => {
+                let num = parseInt(t.textContent.trim(), 10);
+                if (isNaN(num)) return;
+                let x = parseFloat(t.getAttribute('x'));
+                let y = parseFloat(t.getAttribute('y'));
+                let c = Math.floor((x - originX) / step);
+                let r = Math.floor((y - originY) / step);
+                if (r < 0 || r >= height || c < 0 || c >= width) return;
+
+                if (!clueMap[r][c]) clueMap[r][c] = [0, 0];
+                sampleClueCoord = [r, c];
+
+                let cellCx = originX + (c + 0.5) * step;
+                let cellCy = originY + (r + 0.5) * step;
+                if ((x - cellCx) > (y - cellCy)) {
+                    clueMap[r][c][1] = num;
+                } else {
+                    clueMap[r][c][0] = num;
+                }
+            });
+
+            let fillIsBlack = sampleClueCoord ? hasFill[sampleClueCoord[0]][sampleClueCoord[1]] : true;
             let grid = [];
-            for (let topKey of sortedRowTops) {
-                let rowCells = rowsMap.get(topKey);
-                rowCells.sort((a, b) => a.offsetLeft - b.offsetLeft);
-
-                let rowData = [];
-                for (let c of rowCells) {
-                    let isWall = c.classList.contains('wall');
-                    let isTask = c.classList.contains('task');
-
-                    if (isTask) {
-                        // 线索格：提取垂直向下 (v) 和 水平向右 (h)
-                        let vEl = c.querySelector('.task-vertical');
-                        let hEl = c.querySelector('.task-horizontal');
-                        let v = vEl ? parseInt(vEl.innerText.trim()) : 0;
-                        let h = hEl ? parseInt(hEl.innerText.trim()) : 0;
-                        rowData.push([isNaN(v) ? 0 : v, isNaN(h) ? 0 : h]);
-                    } else if (isWall) {
-                        // 纯死黑墙：在 Python 里自动转为 None
-                        rowData.push(null);
+            for (let r = 0; r < height; r++) {
+                let row = [];
+                for (let c = 0; c < width; c++) {
+                    if (clueMap[r][c] !== null) {
+                        row.push(clueMap[r][c]);
+                    } else if ((fillIsBlack && hasFill[r][c]) || (!fillIsBlack && !hasFill[r][c])) {
+                        row.push(null);
                     } else {
-                        // 白格：可填区域，未填记为 0
-                        let numEl = c.querySelector('.number');
-                        let num = numEl ? parseInt(numEl.innerText.trim()) : 0;
-                        rowData.push(isNaN(num) ? 0 : num);
+                        row.push(0);
                     }
                 }
-                grid.push(rowData);
+                grid.push(row);
             }
 
             return { height: height, width: width, grid: grid };
         }""")
 
         browser.close()
-        print(f"✔ 抓取成功！识别尺寸: {data['height']} 行 x {data['width']} 列")
+        print(f"✔ 抓取成功！尺寸: 高 {data['height']} x 宽 {data['width']}")
         return data["height"], data["width"], data["grid"]
 
-#如果是常规尺寸，请仍手动使用抓取器并粘贴到下方，并将下方的自动抓取器注释掉
+def show_kakuro(grid):
+    """
+    数和 (Kakuro) 升级版可视化看板
+    - 保留暗黑高对比度线索配色，放大 40x40 大盘可读性
+    - 支持屏幕自适应防爆框 + 鼠标任意键拖拽平移 + 滚轮滑动
+    """
+    height = len(grid)
+    width = len(grid[0])
 
+    root = tk.Tk()
+    root.title(f"Kakuro Solver ({height}x{width}) - [鼠标按住可拖拽画布]")
+
+    screen_w = root.winfo_screenwidth()
+    screen_h = root.winfo_screenheight()
+
+    max_dim = max(height, width)
+    cell_size = max(28, min(48, 820 // max_dim))
+    margin = 20
+
+    total_w = margin * 2 + cell_size * width
+    total_h = margin * 2 + cell_size * height
+
+    view_w = min(total_w + 30, int(screen_w * 0.85))
+    view_h = min(total_h + 30, int(screen_h * 0.85))
+    root.geometry(f"{view_w}x{view_h}+{(screen_w - view_w)//2}+{(screen_h - view_h)//2}")
+
+    frame = tk.Frame(root)
+    frame.pack(fill=tk.BOTH, expand=True)
+
+    canvas = tk.Canvas(frame, bg="#111111", scrollregion=(0, 0, total_w, total_h))
+    h_bar = tk.Scrollbar(frame, orient=tk.HORIZONTAL, command=canvas.xview)
+    v_bar = tk.Scrollbar(frame, orient=tk.VERTICAL, command=canvas.yview)
+    canvas.configure(xscrollcommand=h_bar.set, yscrollcommand=v_bar.set)
+    h_bar.pack(side=tk.BOTTOM, fill=tk.X)
+    v_bar.pack(side=tk.RIGHT, fill=tk.Y)
+    canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+    for btn in ("<ButtonPress-1>", "<ButtonPress-2>", "<ButtonPress-3>"):
+        canvas.bind(btn, lambda e: canvas.scan_mark(e.x, e.y))
+    for motion in ("<B1-Motion>", "<B2-Motion>", "<B3-Motion>"):
+        canvas.bind(motion, lambda e: canvas.scan_dragto(e.x, e.y, gain=1))
+    canvas.bind("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+    canvas.bind("<Shift-MouseWheel>", lambda e: canvas.xview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+    main_font = ("Consolas", max(10, int(cell_size * 0.54)), "bold")
+    clue_font = ("Arial", max(7, int(cell_size * 0.30)), "bold")
+
+    for r in range(height):
+        for c in range(width):
+            x1 = margin + c * cell_size
+            y1 = margin + r * cell_size
+            x2 = x1 + cell_size
+            y2 = y1 + cell_size
+
+            cell = grid[r][c]
+
+            if cell is None:
+                canvas.create_rectangle(x1, y1, x2, y2, fill="#181818", outline="#2A2A2A", width=1)
+            elif isinstance(cell, (list, tuple)):
+                v_clue, h_clue = cell[0], cell[1]
+                canvas.create_rectangle(x1, y1, x2, y2, fill="#2B2B36", outline="#3C3C48", width=1)
+                canvas.create_line(x1, y1, x2, y2, fill="#555566", width=1)
+
+                if v_clue > 0:
+                    canvas.create_text(
+                        x1 + cell_size * 0.28, y1 + cell_size * 0.72,
+                        text=str(v_clue), fill="#FFAA33", font=clue_font
+                    )
+                if h_clue > 0:
+                    canvas.create_text(
+                        x1 + cell_size * 0.72, y1 + cell_size * 0.28,
+                        text=str(h_clue), fill="#44DD66", font=clue_font
+                    )
+            else:
+                canvas.create_rectangle(x1, y1, x2, y2, fill="#FFFFFF", outline="#777777", width=1)
+                if cell > 0:
+                    canvas.create_text(
+                        (x1 + x2) / 2, (y1 + y2) / 2,
+                        text=str(cell), fill="#0033CC", font=main_font
+                    )
+
+    root.mainloop()
+
+
+#如果是常规尺寸，请仍手动使用抓取器并粘贴到下方，并将下方的自动抓取器注释掉
+height = 8
+width = 8
+grid = [[None,[3,0],[24,0],None,[11,0],[22,0],None,None],[[0,7],0,0,[0,3],0,0,[3,0],None],[[0,4],0,0,[11,14],0,0,0,None],[None,[10,16],0,0,0,0,0,None],[[0,17],0,0,0,0,0,[4,0],None],[[0,8],0,0,0,[0,5],0,0,None],[None,[0,8],0,0,[0,6],0,0,None],[None,None,None,None,None,None,None,None]]
 
 #
 #如果是每日/周/月挑战，用这个
-height, width, grid = fetch_kakuro("https://cn.puzzle-kakuro.com/?size=14")
+height, width, grid = fetch_kakuro("https://cn.puzzle-kakuro.com/?size=17")
 
 #生成超雷霆Plus版四库全书Pro Max
 biglist={}#(行/列格子数,和):((所有可能的排列，预计最多9!项，在key为(9,45)时取到))
@@ -168,84 +283,6 @@ while effect>0:
             
         if not i[0]:#你没用了，再见
             task.remove(i)
-
-
-
-def show_kakuro(grid):
-    height = len(grid)
-    width = len(grid[0])
-    
-    root = tk.Tk()
-    root.title(f"Kakuro Solver Visualization ({height}x{width})")
-
-    # 根据屏幕自适应格子尺寸（40x40 时约 20px，保证能完整显示在屏幕内）
-    max_dim = max(height, width)
-    cell_size = max(16, min(36, 820 // max_dim))
-    
-    canvas_w = cell_size * width
-    canvas_h = cell_size * height
-    
-    canvas = tk.Canvas(root, width=canvas_w, height=canvas_h, bg="#111111")
-    canvas.pack(padx=10, pady=10)
-
-    # 字体尺寸自适应
-    main_font_size = max(8, int(cell_size * 0.58))
-    clue_font_size = max(6, int(cell_size * 0.34))
-    
-    main_font = ("Consolas", main_font_size, "bold")
-    clue_font = ("Arial", clue_font_size, "bold")
-
-    for r in range(height):
-        for c in range(width):
-            x1 = c * cell_size
-            y1 = r * cell_size
-            x2 = x1 + cell_size
-            y2 = y1 + cell_size
-            
-            cell = grid[r][c]
-            
-            if cell is None:
-                # 1. 纯黑死墙
-                canvas.create_rectangle(x1, y1, x2, y2, fill="#181818", outline="#2A2A2A", width=1)
-            
-            elif isinstance(cell, list):
-                # 2. 线索格（深灰底 + 对角斜线切分）
-                v_clue, h_clue = cell[0], cell[1]
-                canvas.create_rectangle(x1, y1, x2, y2, fill="#2B2B36", outline="#3C3C48", width=1)
-                canvas.create_line(x1, y1, x2, y2, fill="#555566", width=1)
-                
-                # 左下半区：垂直向下线索 (v)
-                if v_clue > 0:
-                    canvas.create_text(
-                        x1 + cell_size * 0.28, 
-                        y1 + cell_size * 0.72, 
-                        text=str(v_clue), 
-                        fill="#FFAA33",  # 暖橙色线索
-                        font=clue_font
-                    )
-                # 右上半区：水平向右线索 (h)
-                if h_clue > 0:
-                    canvas.create_text(
-                        x1 + cell_size * 0.72, 
-                        y1 + cell_size * 0.28, 
-                        text=str(h_clue), 
-                        fill="#44DD66",  # 翠绿色线索
-                        font=clue_font
-                    )
-            
-            else:
-                # 3. 白格（填数区）
-                canvas.create_rectangle(x1, y1, x2, y2, fill="#FFFFFF", outline="#777777", width=1)
-                if cell > 0:
-                    canvas.create_text(
-                        x1 + cell_size / 2, 
-                        y1 + cell_size / 2, 
-                        text=str(cell), 
-                        fill="#0033CC",  # 答案用极其清晰的深宝石蓝
-                        font=main_font
-                    )
-
-    root.mainloop()
 
 # 在你求解结束后直接调用：
 show_kakuro(grid)

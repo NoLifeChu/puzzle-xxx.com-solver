@@ -1,67 +1,102 @@
 (function() {
-    let cells = Array.from(document.querySelectorAll('.cell.selectable'));
-    console.log(`检测到 ${cells.length} 个数和格子...`);
+    let paperEl = document.querySelector('.pz-l-paper');
+    let fillEl = document.querySelector('.pz-l-fill-given');
+    let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
 
-    // 1. 自动根据像素坐标把格子聚类成二维矩阵 (防止 DOM 错位)
-    cells.sort((a, b) => a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft);
-
-    let rowsMap = new Map();
-    cells.forEach(c => {
-        let top = c.offsetTop;
-        let foundKey = null;
-        for (let k of rowsMap.keys()) {
-            if (Math.abs(k - top) < 5) {
-                foundKey = k;
-                break;
-            }
-        }
-        if (foundKey === null) {
-            foundKey = top;
-            rowsMap.set(foundKey, []);
-        }
-        rowsMap.get(foundKey).push(c);
-    });
-
-    let sortedRowTops = Array.from(rowsMap.keys()).sort((a, b) => a - b);
-    let height = sortedRowTops.length;
-    let width = rowsMap.get(sortedRowTops[0]).length;
-
-    console.log(`%c✔ 尺寸检测成功: 高 ${height} x 宽 ${width} (总计 ${height * width} 格)`, "color: green; font-weight: bold;");
-
-    // 2. 遍历提取每个格子的真实身份
-    let grid = [];
-    for (let topKey of sortedRowTops) {
-        let rowCells = rowsMap.get(topKey);
-        rowCells.sort((a, b) => a.offsetLeft - b.offsetLeft);
-
-        let rowData = [];
-        for (let c of rowCells) {
-            let isWall = c.classList.contains('wall');
-            let isTask = c.classList.contains('task');
-
-            if (isTask) {
-                // 提取垂直向下 (v) 和 水平向右 (h) 线索
-                let vEl = c.querySelector('.task-vertical');
-                let hEl = c.querySelector('.task-horizontal');
-                let v = vEl ? parseInt(vEl.innerText.trim()) : 0;
-                let h = hEl ? parseInt(hEl.innerText.trim()) : 0;
-                rowData.push([isNaN(v) ? 0 : v, isNaN(h) ? 0 : h]);
-            } else if (isWall) {
-                // 纯黑墙
-                rowData.push(null);
-            } else {
-                // 白格（可填格）：初始为 0
-                let numEl = c.querySelector('.number');
-                let num = numEl ? parseInt(numEl.innerText.trim()) : 0;
-                rowData.push(isNaN(num) ? 0 : num);
-            }
-        }
-        grid.push(rowData);
+    if (!paperEl || !textEls.length) {
+        console.error("未找到数和 SVG 图层！");
+        return;
     }
 
-    // 3. 复制到剪贴板
+    // 1. 从 fill-given 或 text-given 中提取精确网格步长 step
+    let fillPath = fillEl ? Array.from(fillEl.querySelectorAll('path')).map(p => p.getAttribute('d') || '').join(' ') : '';
+    let regRect = /[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*h\s*([\d.-]+)\s*v\s*([\d.-]+)/g;
+    let rects = [];
+    let m;
+
+    while ((m = regRect.exec(fillPath)) !== null) {
+        let x = parseFloat(m[1]), y = parseFloat(m[2]);
+        let w = parseFloat(m[3]), h = parseFloat(m[4]);
+        if (w > 15 && h > 15) rects.push({ cx: x + w / 2, cy: y + h / 2, w, h });
+    }
+
+    function calcStep(coords) {
+        let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+        let diffs = [];
+        for (let i = 1; i < sorted.length; i++) {
+            if (sorted[i] - sorted[i - 1] > 5) diffs.push(sorted[i] - sorted[i - 1]);
+        }
+        if (!diffs.length) return 0;
+        let minD = Math.min(...diffs);
+        for (let k = 1; k <= 10; k++) {
+            let cand = minD / k;
+            if (cand < 8) break;
+            if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
+        }
+        return minD;
+    }
+
+    let step = calcStep(rects.map(r => r.cx)) || calcStep(textEls.map(t => parseFloat(t.getAttribute('x'))));
+    let bbox = paperEl.getBBox();
+    let width = Math.round(bbox.width / step);
+    let height = Math.round(bbox.height / step);
+    let originX = bbox.x + (bbox.width - width * step) / 2;
+    let originY = bbox.y + (bbox.height - height * step) / 2;
+
+    // 2. 标记 fill-given 覆盖的所有格
+    let hasFill = Array.from({length: height}, () => Array(width).fill(false));
+    rects.forEach(({cx, cy}) => {
+        let c = Math.floor((cx - originX) / step);
+        let r = Math.floor((cy - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) hasFill[r][c] = true;
+    });
+
+    // 3. 解析所有线索数字，按斜对角线分入 v (左下) 或 h (右上)
+    let clueMap = Array.from({length: height}, () => Array(width).fill(null));
+    let sampleClueCoord = null;
+
+    textEls.forEach(t => {
+        let num = parseInt(t.textContent.trim(), 10);
+        if (isNaN(num)) return;
+        let x = parseFloat(t.getAttribute('x'));
+        let y = parseFloat(t.getAttribute('y'));
+
+        let c = Math.floor((x - originX) / step);
+        let r = Math.floor((y - originY) / step);
+        if (r < 0 || r >= height || c < 0 || c >= width) return;
+
+        if (!clueMap[r][c]) clueMap[r][c] = [0, 0];
+        sampleClueCoord = [r, c];
+
+        let cellCx = originX + (c + 0.5) * step;
+        let cellCy = originY + (r + 0.5) * step;
+
+        if ((x - cellCx) > (y - cellCy)) {
+            clueMap[r][c][1] = num; // 右上角 -> 水平向右和 h
+        } else {
+            clueMap[r][c][0] = num; // 左下角 -> 竖直向下和 v
+        }
+    });
+
+    // 4. 自校准：利用已知线索格判断 fill-given 画的是黑格还是白格
+    let fillIsBlack = sampleClueCoord ? hasFill[sampleClueCoord[0]][sampleClueCoord[1]] : true;
+
+    let grid = [];
+    for (let r = 0; r < height; r++) {
+        let row = [];
+        for (let c = 0; c < width; c++) {
+            if (clueMap[r][c] !== null) {
+                row.push(clueMap[r][c]);
+            } else if ((fillIsBlack && hasFill[r][c]) || (!fillIsBlack && !hasFill[r][c])) {
+                row.push(null); // 纯黑墙
+            } else {
+                row.push(0);    // 有效白格
+            }
+        }
+        grid.push(row);
+    }
+
     let pyCode = `height = ${height}\nwidth = ${width}\ngrid = ${JSON.stringify(grid).replace(/null/g, "None")}`;
     copy(pyCode);
-
-    console.log("%c✔ 数和盘面全量提取成功！已复制到系统剪贴板！", "color: green; font-size: 14px; font-weight: bold;");
+    console.log(`%c✔ 新版数和提取成功！尺寸: 高 ${height} x 宽 ${width}`, "color: green; font-weight: bold;");
 })();

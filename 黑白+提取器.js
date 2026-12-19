@@ -1,105 +1,126 @@
 (function() {
-    // 1. 抓取所有棋盘格子
-    let cells = Array.from(document.querySelectorAll('div[tabindex="-1"]')).filter(c => 
-        c.classList.contains('cell') || c.classList.contains('task-cell')
-    );
-
-    cells.sort((a, b) => a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft);
-
-    let rowsMap = new Map();
-    cells.forEach(c => {
-        let top = c.offsetTop;
-        let foundKey = null;
-        for (let k of rowsMap.keys()) {
-            if (Math.abs(k - top) < 5) { foundKey = k; break; }
-        }
-        if (foundKey === null) { foundKey = top; rowsMap.set(foundKey, []); }
-        rowsMap.get(foundKey).push(c);
-    });
-
-    let sortedRowTops = Array.from(rowsMap.keys()).sort((a, b) => a - b);
-    let height = sortedRowTops.length;
-    let width = rowsMap.get(sortedRowTops[0]).length;
-
-    let firstRow = rowsMap.get(sortedRowTops[0]);
-    firstRow.sort((a, b) => a.offsetLeft - b.offsetLeft);
-    let sortedColLefts = firstRow.map(c => c.offsetLeft);
-
-    let cell_h = sortedRowTops.length > 1 ? (sortedRowTops[1] - sortedRowTops[0]) : 35;
-    let cell_w = sortedColLefts.length > 1 ? (sortedColLefts[1] - sortedColLefts[0]) : 35;
-
-    // 2. 提取基础棋盘状态 (黑1, 白0, 未知-1)
-    let grid = [];
-    for (let topKey of sortedRowTops) {
-        let rowCells = rowsMap.get(topKey);
-        rowCells.sort((a, b) => a.offsetLeft - b.offsetLeft);
-        let rowData = [];
-        for (let c of rowCells) {
-            if (c.classList.contains('cell-1')) rowData.push(1);
-            else if (c.classList.contains('cell-0')) rowData.push(0);
-            else rowData.push(-1);
-        }
-        grid.push(rowData);
+    let paperEl = document.querySelector('.pz-l-paper');
+    if (!paperEl) {
+        console.error("未找到新版黑白/黑白+ SVG 图层！");
+        return;
     }
 
-    // 3. 修正后的线索提取（修复作者 h/v 分界线命名反转！）
-    let clues = Array.from(document.querySelectorAll('.comparison-clue'));
-    let same_pairs = []; // 相等对 (=)
-    let diff_pairs = []; // 不等对 (x)
-
-    function findClosestIndex(arr, val) {
-        let bestIdx = 0, minDiff = Infinity;
-        for (let i = 0; i < arr.length; i++) {
-            let diff = Math.abs(arr[i] - val);
-            if (diff < minDiff) { minDiff = diff; bestIdx = i; }
-        }
-        return bestIdx;
+    // 1. 通用路径读取器：同时兼容 <path class="..."> 与 <g class="..."><path>...</g>
+    function getPathStrings(selector) {
+        let res = [];
+        document.querySelectorAll(selector).forEach(el => {
+            if (el.tagName.toLowerCase() === 'path') {
+                res.push(el.getAttribute('d') || '');
+            } else {
+                el.querySelectorAll('path').forEach(p => res.push(p.getAttribute('d') || ''));
+            }
+        });
+        return res;
     }
 
-    clues.forEach(el => {
-        let isEq = el.classList.contains('eqh') || el.classList.contains('eqv') || el.classList.contains('icon-eq');
-        
-        // 关键修正：
-        // eqv / nev = 竖直分界线 -> 分隔左右两格 (Left-Right)！
-        // eqh / neh = 水平分界线 -> 分隔上下两格 (Top-Bottom)！
-        let isLeftRight = el.classList.contains('eqv') || el.classList.contains('nev');
-
-        let top = el.offsetTop;
-        let left = el.offsetLeft;
-
-        if (isLeftRight) {
-            // 左右关系：行在中心半高处，列在分界右格首
-            let r = findClosestIndex(sortedRowTops, top - cell_h / 2);
-            let rightCol = findClosestIndex(sortedColLefts, left);
-            let leftCol = rightCol - 1;
-
-            if (0 <= r && r < height && 0 <= leftCol && rightCol < width) {
-                let pair = [[r, leftCol], [r, rightCol]];
-                if (isEq) same_pairs.push(pair);
-                else diff_pairs.push(pair);
+    // 2. 通用圆圈中心解析器
+    function parseCircles(selector) {
+        let res = [];
+        getPathStrings(selector).forEach(d => {
+            let reg = /[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*a\s*([\d.-]+)/g;
+            let m;
+            while ((m = reg.exec(d)) !== null) {
+                res.push({ cx: parseFloat(m[1]) + parseFloat(m[3]), cy: parseFloat(m[2]) });
             }
-        } else {
-            // 上下关系：列在中心半宽处，行在分界下格首
-            let c = findClosestIndex(sortedColLefts, left - cell_w / 2);
-            let bottomRow = findClosestIndex(sortedRowTops, top);
-            let topRow = bottomRow - 1;
+        });
+        return res;
+    }
 
-            if (0 <= c && c < width && 0 <= topRow && bottomRow < height) {
-                let pair = [[topRow, c], [bottomRow, c]];
-                if (isEq) same_pairs.push(pair);
-                else diff_pairs.push(pair);
+    // 同时兼容 黑白+(bp) 与 普通黑白(b) 的初始固定点，兜底读取用户标记层
+    let blackCircles = parseCircles('.pz-s-bp-dot-on, .pz-s-b-dot-b');
+    let whiteCircles = parseCircles('.pz-s-bp-dot, .pz-s-b-dot-w');
+    if (!blackCircles.length && !whiteCircles.length) {
+        blackCircles = parseCircles('.pz-s-bp-on, .pz-s-b-black');
+        whiteCircles = parseCircles('.pz-s-bp-hole, .pz-s-b-in');
+    }
+
+    let allCircles = blackCircles.concat(whiteCircles);
+    function calcStep(coords) {
+        let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+        let diffs = [];
+        for (let i = 1; i < sorted.length; i++) {
+            if (sorted[i] - sorted[i - 1] > 8) diffs.push(sorted[i] - sorted[i - 1]);
+        }
+        if (!diffs.length) return 0;
+        let minD = Math.min(...diffs);
+        for (let k = 1; k <= 30; k++) {
+            let cand = minD / k;
+            if (cand < 15) break;
+            if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
+        }
+        return minD;
+    }
+
+    let step = calcStep(allCircles.map(c => c.cx)) || calcStep(allCircles.map(c => c.cy));
+    let bbox = paperEl.getBBox();
+    let width = Math.round(bbox.width / step);
+    let height = Math.round(bbox.height / step);
+    let originX = bbox.x + (bbox.width - width * step) / 2;
+    let originY = bbox.y + (bbox.height - height * step) / 2;
+
+    // 3. 构建 grid (-1: 空, 0: 白, 1: 黑)
+    let grid = Array.from({length: height}, () => Array(width).fill(-1));
+    blackCircles.forEach(({cx, cy}) => {
+        let c = Math.floor((cx - originX) / step), r = Math.floor((cy - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = 1;
+    });
+    whiteCircles.forEach(({cx, cy}) => {
+        let c = Math.floor((cx - originX) / step), r = Math.floor((cy - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = 0;
+    });
+
+    // 4. 解析黑白+ 符号 (= 和 ×)
+    let xPoints = [];
+    getPathStrings('.pz-l-text-given .pz-s-bp-clue').forEach(d => {
+        d.split(/(?=[Mm])/).forEach(sp => {
+            if (sp.includes('q')) {
+                let m = /^[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)/.exec(sp);
+                if (m) xPoints.push({ x: parseFloat(m[1]), y: parseFloat(m[2]) });
+            }
+        });
+    });
+
+    let same_pairs = [];
+    let diff_pairs = [];
+    getPathStrings('.pz-l-text-given .pz-s-bp-clue-box').forEach(d => {
+        let regBox = /[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*h\s*([\d.-]+)/g;
+        let m;
+        while ((m = regBox.exec(d)) !== null) {
+            let bx = parseFloat(m[1]), by = parseFloat(m[2]), bw = parseFloat(m[3]);
+            let cx = bx + bw / 2 + 1.5;
+            let cy = by + bw / 2 + 3.5;
+
+            let fx = (cx - originX) / step;
+            let fy = (cy - originY) / step;
+            let isDiff = xPoints.some(pt => pt.x >= bx - 5 && pt.x <= bx + bw + 10 && pt.y >= by - 5 && pt.y <= by + bw + 15);
+
+            let pair = null;
+            if (Math.abs(fx - Math.round(fx)) < Math.abs(fy - Math.round(fy))) {
+                let c = Math.round(fx), r = Math.floor(fy);
+                if (r >= 0 && r < height && c >= 1 && c < width) pair = `((${r},${c - 1}),(${r},${c}))`;
+            } else {
+                let r = Math.round(fy), c = Math.floor(fx);
+                if (r >= 1 && r < height && c >= 0 && c < width) pair = `((${r - 1},${c}),(${r},${c}))`;
+            }
+
+            if (pair) {
+                if (isDiff) diff_pairs.push(pair);
+                else same_pairs.push(pair);
             }
         }
     });
 
-    console.log(`%c✔ 黑白+ 修正提取成功！宽 ${width} x 高 ${height} | 相等对: ${same_pairs.length}, 不等对: ${diff_pairs.length}`, "color: green; font-weight: bold;");
-
-    let pyCode = `width = ${width}\n` +
-                 `height = ${height}\n` +
-                 `grid = ${JSON.stringify(grid)}\n` +
-                 `same_pairs = ${JSON.stringify(same_pairs).replace(/\[/g, "(").replace(/\]/g, ")")}\n` +
-                 `diff_pairs = ${JSON.stringify(diff_pairs).replace(/\[/g, "(").replace(/\]/g, ")")}`;
+    let pyCode = `width = ${width}\nheight = ${height}\ngrid = ${JSON.stringify(grid)}`;
+    if (same_pairs.length || diff_pairs.length) {
+        pyCode += `\nsame_pairs = (${same_pairs.join(',')}${same_pairs.length === 1 ? ',' : ''})` +
+                  `\ndiff_pairs = (${diff_pairs.join(',')}${diff_pairs.length === 1 ? ',' : ''})`;
+    }
 
     copy(pyCode);
-    console.log("已复制到剪贴板，快去可视化窗口看对齐效果！");
+    console.log(`%c✔ 提取成功！尺寸: ${width}x${height} | 黑:${blackCircles.length} 白:${whiteCircles.length} | =:${same_pairs.length} ×:${diff_pairs.length}`, "color: green; font-weight: bold;");
 })();

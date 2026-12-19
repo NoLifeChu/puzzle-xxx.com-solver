@@ -6,24 +6,40 @@ from playwright.sync_api import sync_playwright
 
 def fetch_futoshiki(url="https://www.puzzle-futoshiki.com/"):
     """
-    后台静默抓取不等号数独，返回 (size, grid, inequalities)
-    - size: 棋盘尺寸 (如 9, 11)
-    - grid: 2D 矩阵 (0: 空格, 1~size: 初始数字，自动转换 A->10, B->11)
-    - inequalities: 有向不等关系列表 [((big_r, big_c), (small_r, small_c)), ...]，均表示 big > small
+    新版不等号数独无头抓取器（适配 pz-board SVG 引擎）
+    返回 (size, grid, inequalities)
     """
     print(f"正在后台抓取不等号数独: {url} ...")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
-        page.goto(url)
-        page.wait_for_selector(".sudoku-cell-back .cell.selectable")
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".pz-l-grid path")
 
         data = page.evaluate("""() => {
-            let container = document.querySelector('.sudoku-cell-back') || document.querySelector('#game');
-            let cells = Array.from(container.querySelectorAll('.cell.selectable'));
-            let items = cells.map(el => {
-                let rect = el.getBoundingClientRect();
-                return { el: el, cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2 };
+            let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
+
+            function getPathStrings(selector) {
+                let res = [];
+                document.querySelectorAll(selector).forEach(el => {
+                    if (el.tagName.toLowerCase() === 'path') {
+                        res.push(el.getAttribute('d') || '');
+                    } else {
+                        el.querySelectorAll('path').forEach(p => res.push(p.getAttribute('d') || ''));
+                    }
+                });
+                return res;
+            }
+
+            let rawX = [], rawY = [];
+            let regCell = /[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*h\\s*([\\d.-]+)\\s*v\\s*([\\d.-]+)/g;
+            getPathStrings('.pz-l-grid').forEach(d => {
+                let m;
+                while ((m = regCell.exec(d)) !== null) {
+                    let x = parseFloat(m[1]), y = parseFloat(m[2]), w = parseFloat(m[3]), h = parseFloat(m[4]);
+                    if (w > 15) rawX.push(x + w / 2);
+                    if (h > 15) rawY.push(y + h / 2);
+                }
             });
 
             function cluster(values) {
@@ -35,11 +51,11 @@ def fetch_futoshiki(url="https://www.puzzle-futoshiki.com/"):
                 return res.sort((a, b) => a - b);
             }
 
-            let uniqueY = cluster(items.map(it => it.cy));
-            let uniqueX = cluster(items.map(it => it.cx));
-            let size = uniqueY.length;
+            let colCenters = cluster(rawX);
+            let rowCenters = cluster(rawY);
+            let size = rowCenters.length;
 
-            function getIndex(val, arr) {
+            function getNearest(val, arr) {
                 let bestIdx = 0, minDiff = 999999;
                 for (let i = 0; i < arr.length; i++) {
                     let diff = Math.abs(val - arr[i]);
@@ -48,7 +64,7 @@ def fetch_futoshiki(url="https://www.puzzle-futoshiki.com/"):
                 return bestIdx;
             }
 
-            function getMidIndex(val, arr) {
+            function getMidNearest(val, arr) {
                 let bestIdx = 0, minDiff = 999999;
                 for (let i = 0; i < arr.length - 1; i++) {
                     let mid = (arr[i] + arr[i + 1]) / 2;
@@ -61,43 +77,42 @@ def fetch_futoshiki(url="https://www.puzzle-futoshiki.com/"):
             let grid = Array.from({length: size}, () => Array(size).fill(0));
             function parseNum(txt) {
                 txt = txt.trim();
-                if (!txt) return 0;
                 if (/^\\d+$/.test(txt)) return parseInt(txt, 10);
                 if (/^[A-Za-z]$/.test(txt)) return txt.toUpperCase().charCodeAt(0) - 55;
                 return 0;
             }
 
-            items.forEach(({el, cx, cy}) => {
-                if (el.classList.contains('task')) {
-                    let r = getIndex(cy, uniqueY);
-                    let c = getIndex(cx, uniqueX);
-                    let numEl = el.querySelector('.number') || el;
-                    grid[r][c] = parseNum(numEl.innerText);
-                }
+            textEls.forEach(t => {
+                let num = parseNum(t.textContent);
+                if (!num) return;
+                let x = parseFloat(t.getAttribute('x')), y = parseFloat(t.getAttribute('y'));
+                grid[getNearest(y, rowCenters)][getNearest(x, colCenters)] = num;
             });
 
             let inequalities = [];
-            Array.from(container.querySelectorAll('.condition')).forEach(el => {
-                let rect = el.getBoundingClientRect();
-                let cx = rect.left + rect.width / 2;
-                let cy = rect.top + rect.height / 2;
+            let regSign = /[Mm]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*[Ll]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)\\s*[Ll]\\s*([\\d.-]+)[,\\s]+([\\d.-]+)/g;
 
-                if (el.classList.contains('condition-right')) {
-                    let r = getIndex(cy, uniqueY), c = getMidIndex(cx, uniqueX);
-                    inequalities.push([[r, c], [r, c + 1]]);
-                } else if (el.classList.contains('condition-left')) {
-                    let r = getIndex(cy, uniqueY), c = getMidIndex(cx, uniqueX);
-                    inequalities.push([[r, c + 1], [r, c]]);
-                } else if (el.classList.contains('condition-down')) {
-                    let r = getMidIndex(cy, uniqueY), c = getIndex(cx, uniqueX);
-                    inequalities.push([[r, c], [r + 1, c]]);
-                } else if (el.classList.contains('condition-up')) {
-                    let r = getMidIndex(cy, uniqueY), c = getIndex(cx, uniqueX);
-                    inequalities.push([[r + 1, c], [r, c]]);
+            getPathStrings('.pz-l-glyph-given .pz-s-sign').forEach(d => {
+                let m;
+                while ((m = regSign.exec(d)) !== null) {
+                    let x1 = parseFloat(m[1]), y1 = parseFloat(m[2]);
+                    let x2 = parseFloat(m[3]), y2 = parseFloat(m[4]);
+                    let x3 = parseFloat(m[5]), y3 = parseFloat(m[6]);
+                    let mx = (x1 + x3) / 2, my = (y1 + y3) / 2;
+                    let dx = x2 - mx, dy = y2 - my;
+                    let cx = (x2 + mx) / 2, cy = (y2 + my) / 2;
+
+                    if (Math.abs(dx) > Math.abs(dy)) {
+                        let r = getNearest(cy, rowCenters), c = getMidNearest(cx, colCenters);
+                        inequalities.push(dx > 0 ? [[r, c], [r, c + 1]] : [[r, c + 1], [r, c]]);
+                    } else {
+                        let r = getMidNearest(cy, rowCenters), c = getNearest(cx, colCenters);
+                        inequalities.push(dy > 0 ? [[r, c], [r + 1, c]] : [[r + 1, c], [r, c]]);
+                    }
                 }
             });
 
-            return { size: size, grid: grid, inequalities: inequalities };
+            return { size, grid, inequalities };
         }""")
 
         browser.close()

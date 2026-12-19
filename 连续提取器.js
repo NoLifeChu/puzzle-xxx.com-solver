@@ -1,15 +1,28 @@
 (function() {
-    let container = document.querySelector('.sudoku-cell-back') || document.querySelector('#game');
-    let cells = Array.from(container.querySelectorAll('.cell.selectable'));
-    if (!cells.length) {
-        console.error("未找到连续数独棋盘！");
-        return;
+    let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
+
+    function getPathStrings(selector) {
+        let res = [];
+        document.querySelectorAll(selector).forEach(el => {
+            if (el.tagName.toLowerCase() === 'path') {
+                res.push(el.getAttribute('d') || '');
+            } else {
+                el.querySelectorAll('path').forEach(p => res.push(p.getAttribute('d') || ''));
+            }
+        });
+        return res;
     }
 
-    // 1. 聚类所有格子中心坐标
-    let items = cells.map(el => {
-        let rect = el.getBoundingClientRect();
-        return { el: el, cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2 };
+    // 1. 从 pz-l-grid 获取所有格子的精确中心坐标
+    let rawX = [], rawY = [];
+    let regCell = /[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*h\s*([\d.-]+)\s*v\s*([\d.-]+)/g;
+    getPathStrings('.pz-l-grid').forEach(d => {
+        let m;
+        while ((m = regCell.exec(d)) !== null) {
+            let x = parseFloat(m[1]), y = parseFloat(m[2]), w = parseFloat(m[3]), h = parseFloat(m[4]);
+            if (w > 15) rawX.push(x + w / 2);
+            if (h > 15) rawY.push(y + h / 2);
+        }
     });
 
     function cluster(values) {
@@ -21,11 +34,11 @@
         return res.sort((a, b) => a - b);
     }
 
-    let uniqueY = cluster(items.map(it => it.cy));
-    let uniqueX = cluster(items.map(it => it.cx));
-    let size = uniqueY.length;
+    let colCenters = cluster(rawX);
+    let rowCenters = cluster(rawY);
+    let size = rowCenters.length;
 
-    function getIndex(val, arr) {
+    function getNearest(val, arr) {
         let bestIdx = 0, minDiff = 999999;
         for (let i = 0; i < arr.length; i++) {
             let diff = Math.abs(val - arr[i]);
@@ -34,7 +47,7 @@
         return bestIdx;
     }
 
-    function getMidIndex(val, arr) {
+    function getMidNearest(val, arr) {
         let bestIdx = 0, minDiff = 999999;
         for (let i = 0; i < arr.length - 1; i++) {
             let mid = (arr[i] + arr[i + 1]) / 2;
@@ -48,34 +61,39 @@
     let grid = Array.from({length: size}, () => Array(size).fill(0));
     function parseNum(txt) {
         txt = txt.trim();
-        if (!txt) return 0;
         if (/^\d+$/.test(txt)) return parseInt(txt, 10);
         if (/^[A-Za-z]$/.test(txt)) return txt.toUpperCase().charCodeAt(0) - 55;
         return 0;
     }
 
-    items.forEach(({el, cx, cy}) => {
-        if (el.classList.contains('task')) {
-            let r = getIndex(cy, uniqueY);
-            let c = getIndex(cx, uniqueX);
-            let numEl = el.querySelector('.number') || el;
-            grid[r][c] = parseNum(numEl.innerText);
-        }
+    textEls.forEach(t => {
+        let num = parseNum(t.textContent);
+        if (!num) return;
+        let x = parseFloat(t.getAttribute('x')), y = parseFloat(t.getAttribute('y'));
+        grid[getNearest(y, rowCenters)][getNearest(x, colCenters)] = num;
     });
 
-    // 3. 提取所有黑圆点相邻关系 ((r1, c1), (r2, c2))
+    // 3. 解析 .pz-s-dot 连续圆点
     let dots = [];
-    Array.from(container.querySelectorAll('.condition')).forEach(el => {
-        let rect = el.getBoundingClientRect();
-        let cx = rect.left + rect.width / 2;
-        let cy = rect.top + rect.height / 2;
+    let regDot = /[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*a\s*([\d.-]+)/g;
+    getPathStrings('.pz-l-glyph-given .pz-s-dot').forEach(d => {
+        let m;
+        while ((m = regDot.exec(d)) !== null) {
+            let cx = parseFloat(m[1]) + parseFloat(m[3]);
+            let cy = parseFloat(m[2]);
 
-        if (el.classList.contains('condition-right') || el.classList.contains('condition-left')) {
-            let r = getIndex(cy, uniqueY), c = getMidIndex(cx, uniqueX);
-            dots.push(`((${r}, ${c}), (${r}, ${c + 1}))`);
-        } else if (el.classList.contains('condition-down') || el.classList.contains('condition-up')) {
-            let r = getMidIndex(cy, uniqueY), c = getIndex(cx, uniqueX);
-            dots.push(`((${r}, ${c}), (${r + 1}, ${c}))`);
+            let minDx = Math.min(...colCenters.map(v => Math.abs(cx - v)));
+            let minDy = Math.min(...rowCenters.map(v => Math.abs(cy - v)));
+
+            if (minDx > minDy) {
+                // 左右相邻
+                let r = getNearest(cy, rowCenters), c = getMidNearest(cx, colCenters);
+                dots.push(`((${r}, ${c}), (${r}, ${c + 1}))`);
+            } else {
+                // 上下相邻
+                let r = getMidNearest(cy, rowCenters), c = getNearest(cx, colCenters);
+                dots.push(`((${r}, ${c}), (${r + 1}, ${c}))`);
+            }
         }
     });
 
@@ -84,5 +102,5 @@
                  `dots = [${dots.join(', ')}]`;
 
     copy(pyCode);
-    console.log(`%c✔ 连续数独提取成功！尺寸: ${size}x${size} | 共 ${dots.length} 个连续圆点`, "color: green; font-weight: bold;");
+    console.log(`%c✔ 新版连续数独提取成功！尺寸: ${size}x${size} | 共 ${dots.length} 个连续圆点`, "color: green; font-weight: bold;");
 })();

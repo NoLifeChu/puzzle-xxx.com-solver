@@ -1,61 +1,126 @@
 (function() {
-    // 1. 抓取所有带有 tabindex="-1" 的棋盘格子（避开外围 a-z 和 1-40 的坐标轴标签）
-    let cells = Array.from(document.querySelectorAll('div[tabindex="-1"]')).filter(c => 
-        c.classList.contains('cell') || c.classList.contains('task-cell')
-    );
-    console.log(`检测到 ${cells.length} 个黑白格子...`);
-
-    // 2. 物理坐标容差聚类：自动按垂直高度 top 分行
-    cells.sort((a, b) => a.offsetTop - b.offsetTop || a.offsetLeft - b.offsetLeft);
-
-    let rowsMap = new Map();
-    cells.forEach(c => {
-        let top = c.offsetTop;
-        let foundKey = null;
-        for (let k of rowsMap.keys()) {
-            if (Math.abs(k - top) < 5) { // 5px 容差聚类同一行
-                foundKey = k;
-                break;
-            }
-        }
-        if (foundKey === null) {
-            foundKey = top;
-            rowsMap.set(foundKey, []);
-        }
-        rowsMap.get(foundKey).push(c);
-    });
-
-    let sortedRowTops = Array.from(rowsMap.keys()).sort((a, b) => a - b);
-    let height = sortedRowTops.length;
-    let width = rowsMap.get(sortedRowTops[0]).length;
-
-    console.log(`%c✔ 尺寸自适应检测成功: 宽 ${width} x 高 ${height} (总计 ${height * width} 格)`, "color: green; font-weight: bold;");
-
-    // 3. 提取矩阵数值：黑=1, 白=0, 未知=-1
-    let grid = [];
-    for (let topKey of sortedRowTops) {
-        let rowCells = rowsMap.get(topKey);
-        rowCells.sort((a, b) => a.offsetLeft - b.offsetLeft); // 每行按 left 从左到右排
-
-        let rowData = [];
-        for (let c of rowCells) {
-            if (c.classList.contains('cell-1')) {
-                rowData.push(1);  // 黑子
-            } else if (c.classList.contains('cell-0')) {
-                rowData.push(0);  // 白子
-            } else {
-                rowData.push(-1); // 未填未知格
-            }
-        }
-        grid.push(rowData);
+    let paperEl = document.querySelector('.pz-l-paper');
+    if (!paperEl) {
+        console.error("未找到新版黑白/黑白+ SVG 图层！");
+        return;
     }
 
-    // 4. 生成 Python 规范代码并复制到剪贴板
-    let pyCode = `width = ${width}\n` +
-                 `height = ${height}\n` +
-                 `grid = ${JSON.stringify(grid)}`;
+    // 1. 通用路径读取器：同时兼容 <path class="..."> 与 <g class="..."><path>...</g>
+    function getPathStrings(selector) {
+        let res = [];
+        document.querySelectorAll(selector).forEach(el => {
+            if (el.tagName.toLowerCase() === 'path') {
+                res.push(el.getAttribute('d') || '');
+            } else {
+                el.querySelectorAll('path').forEach(p => res.push(p.getAttribute('d') || ''));
+            }
+        });
+        return res;
+    }
+
+    // 2. 通用圆圈中心解析器
+    function parseCircles(selector) {
+        let res = [];
+        getPathStrings(selector).forEach(d => {
+            let reg = /[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*a\s*([\d.-]+)/g;
+            let m;
+            while ((m = reg.exec(d)) !== null) {
+                res.push({ cx: parseFloat(m[1]) + parseFloat(m[3]), cy: parseFloat(m[2]) });
+            }
+        });
+        return res;
+    }
+
+    // 同时兼容 黑白+(bp) 与 普通黑白(b) 的初始固定点，兜底读取用户标记层
+    let blackCircles = parseCircles('.pz-s-bp-dot-on, .pz-s-b-dot-b');
+    let whiteCircles = parseCircles('.pz-s-bp-dot, .pz-s-b-dot-w');
+    if (!blackCircles.length && !whiteCircles.length) {
+        blackCircles = parseCircles('.pz-s-bp-on, .pz-s-b-black');
+        whiteCircles = parseCircles('.pz-s-bp-hole, .pz-s-b-in');
+    }
+
+    let allCircles = blackCircles.concat(whiteCircles);
+    function calcStep(coords) {
+        let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+        let diffs = [];
+        for (let i = 1; i < sorted.length; i++) {
+            if (sorted[i] - sorted[i - 1] > 8) diffs.push(sorted[i] - sorted[i - 1]);
+        }
+        if (!diffs.length) return 0;
+        let minD = Math.min(...diffs);
+        for (let k = 1; k <= 30; k++) {
+            let cand = minD / k;
+            if (cand < 15) break;
+            if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
+        }
+        return minD;
+    }
+
+    let step = calcStep(allCircles.map(c => c.cx)) || calcStep(allCircles.map(c => c.cy));
+    let bbox = paperEl.getBBox();
+    let width = Math.round(bbox.width / step);
+    let height = Math.round(bbox.height / step);
+    let originX = bbox.x + (bbox.width - width * step) / 2;
+    let originY = bbox.y + (bbox.height - height * step) / 2;
+
+    // 3. 构建 grid (-1: 空, 0: 白, 1: 黑)
+    let grid = Array.from({length: height}, () => Array(width).fill(-1));
+    blackCircles.forEach(({cx, cy}) => {
+        let c = Math.floor((cx - originX) / step), r = Math.floor((cy - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = 1;
+    });
+    whiteCircles.forEach(({cx, cy}) => {
+        let c = Math.floor((cx - originX) / step), r = Math.floor((cy - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = 0;
+    });
+
+    // 4. 解析黑白+ 符号 (= 和 ×)
+    let xPoints = [];
+    getPathStrings('.pz-l-text-given .pz-s-bp-clue').forEach(d => {
+        d.split(/(?=[Mm])/).forEach(sp => {
+            if (sp.includes('q')) {
+                let m = /^[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)/.exec(sp);
+                if (m) xPoints.push({ x: parseFloat(m[1]), y: parseFloat(m[2]) });
+            }
+        });
+    });
+
+    let same_pairs = [];
+    let diff_pairs = [];
+    getPathStrings('.pz-l-text-given .pz-s-bp-clue-box').forEach(d => {
+        let regBox = /[Mm]\s*([\d.-]+)[,\s]+([\d.-]+)\s*h\s*([\d.-]+)/g;
+        let m;
+        while ((m = regBox.exec(d)) !== null) {
+            let bx = parseFloat(m[1]), by = parseFloat(m[2]), bw = parseFloat(m[3]);
+            let cx = bx + bw / 2 + 1.5;
+            let cy = by + bw / 2 + 3.5;
+
+            let fx = (cx - originX) / step;
+            let fy = (cy - originY) / step;
+            let isDiff = xPoints.some(pt => pt.x >= bx - 5 && pt.x <= bx + bw + 10 && pt.y >= by - 5 && pt.y <= by + bw + 15);
+
+            let pair = null;
+            if (Math.abs(fx - Math.round(fx)) < Math.abs(fy - Math.round(fy))) {
+                let c = Math.round(fx), r = Math.floor(fy);
+                if (r >= 0 && r < height && c >= 1 && c < width) pair = `((${r},${c - 1}),(${r},${c}))`;
+            } else {
+                let r = Math.round(fy), c = Math.floor(fx);
+                if (r >= 1 && r < height && c >= 0 && c < width) pair = `((${r - 1},${c}),(${r},${c}))`;
+            }
+
+            if (pair) {
+                if (isDiff) diff_pairs.push(pair);
+                else same_pairs.push(pair);
+            }
+        }
+    });
+
+    let pyCode = `width = ${width}\nheight = ${height}\ngrid = ${JSON.stringify(grid)}`;
+    if (same_pairs.length || diff_pairs.length) {
+        pyCode += `\nsame_pairs = (${same_pairs.join(',')}${same_pairs.length === 1 ? ',' : ''})` +
+                  `\ndiff_pairs = (${diff_pairs.join(',')}${diff_pairs.length === 1 ? ',' : ''})`;
+    }
 
     copy(pyCode);
-    console.log("%c✔ 黑白数据全量提取成功！已复制到系统剪贴板！", "color: green; font-size: 14px; font-weight: bold;");
-    console.log("前 2 行数据预览:", grid.slice(0, 2));
+    console.log(`%c✔ 提取成功！尺寸: ${width}x${height} | 黑:${blackCircles.length} 白:${whiteCircles.length} | =:${same_pairs.length} ×:${diff_pairs.length}`, "color: green; font-weight: bold;");
 })();

@@ -1,76 +1,49 @@
 (function() {
-    let cells = Array.from(document.querySelectorAll('.shikaku-cell-back .cell.selectable, .cell.selectable'));
-    if (!cells.length) {
-        console.error("未找到数方格子元素！");
+    let paperEl = document.querySelector('.pz-l-paper');
+    let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
+
+    if (!paperEl || !textEls.length) {
+        console.error("未找到新版数方 SVG 图层！");
         return;
     }
 
-    // 1. 物理像素提取函数 (兼容缩放与各种定位)
-    function getPx(el, prop) {
-        let val = el.style[prop];
-        if (val && val.includes('px')) return parseFloat(val);
-        return el.getBoundingClientRect()[prop === 'top' ? 'top' : 'left'];
-    }
+    let items = textEls.map(t => ({
+        x: parseFloat(t.getAttribute('x')),
+        y: parseFloat(t.getAttribute('y')),
+        num: parseInt(t.textContent.trim(), 10)
+    })).filter(it => !isNaN(it.x) && !isNaN(it.y) && !isNaN(it.num));
 
-    // 2. 分别聚类提取行 Y 坐标（高）与列 X 坐标（宽），5px 容差防抖
-    function cluster(values) {
-        values.sort((a, b) => a - b);
-        let res = [];
-        values.forEach(v => {
-            if (!res.some(existing => Math.abs(existing - v) < 5)) {
-                res.push(v);
-            }
-        });
-        return res.sort((a, b) => a - b);
-    }
-
-    let allY = cells.map(c => getPx(c, 'top'));
-    let allX = cells.map(c => getPx(c, 'left'));
-
-    let uniqueY = cluster(allY);
-    let uniqueX = cluster(allX);
-
-    let height = uniqueY.length;
-    let width = uniqueX.length;
-
-    function getIndex(val, arr) {
-        let bestIdx = 0, minDiff = 999999;
-        for (let i = 0; i < arr.length; i++) {
-            let diff = Math.abs(val - arr[i]);
-            if (diff < minDiff) {
-                minDiff = diff;
-                bestIdx = i;
-            }
+    function calcStep(coords) {
+        let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+        let diffs = [];
+        for (let i = 1; i < sorted.length; i++) {
+            if (sorted[i] - sorted[i - 1] > 5) diffs.push(sorted[i] - sorted[i - 1]);
         }
-        return bestIdx;
+        if (!diffs.length) return 0;
+        let minD = Math.min(...diffs);
+        for (let k = 1; k <= 20; k++) {
+            let cand = minD / k;
+            if (cand < 8) break;
+            if (diffs.every(d => Math.abs(d - Math.round(d / cand) * cand) < 2)) return cand;
+        }
+        return minD;
     }
 
-    // 3. 构造长方形二维矩阵 (未给出的空格存为 None)
+    let step = calcStep(items.map(it => it.x)) || calcStep(items.map(it => it.y));
+    let bbox = paperEl.getBBox();
+    let width = Math.round(bbox.width / step);
+    let height = Math.round(bbox.height / step);
+    let originX = bbox.x + (bbox.width - width * step) / 2;
+    let originY = bbox.y + (bbox.height - height * step) / 2;
+
     let grid = Array.from({length: height}, () => Array(width).fill(null));
-
-    cells.forEach(c => {
-        let y_px = getPx(c, 'top');
-        let x_px = getPx(c, 'left');
-
-        let r = getIndex(y_px, uniqueY);
-        let col = getIndex(x_px, uniqueX);
-
-        let txt = c.innerText.trim();
-        if (txt !== "" && !isNaN(txt)) {
-            grid[r][col] = parseInt(txt);
-        } else {
-            grid[r][col] = null;
-        }
+    items.forEach(({x, y, num}) => {
+        let c = Math.floor((x - originX) / step);
+        let r = Math.floor((y - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = num;
     });
 
-    // 4. 组装 Python 代码并复制
-    let pyCode = `width = ${width}\n` +
-                 `height = ${height}\n` +
-                 `grid = ${JSON.stringify(grid).replace(/null/g, "None")}`;
-
+    let pyCode = `width = ${width}\nheight = ${height}\ngrid = ${JSON.stringify(grid).replace(/null/g, "None")}`;
     copy(pyCode);
-
-    console.log(`%c✔ 数方数据提取成功！尺寸: 宽 ${width} x 高 ${height}`, "color: green; font-size: 14px; font-weight: bold;");
-    console.log("前两行预览:", grid.slice(0, 2));
-    console.log("数据已自动复制到剪贴板，直接在 Python 里 Ctrl+V！");
+    console.log(`%c✔ 新版数方提取成功！尺寸: 宽 ${width} x 高 ${height}`, "color: green; font-weight: bold;");
 })();

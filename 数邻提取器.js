@@ -1,75 +1,42 @@
-(function(){
-    // 1. 获取所有绝对定位的格子
-    let cells = Array.from(document.querySelectorAll('#game .cell'));
-    if (cells.length === 0) {
-        cells = Array.from(document.querySelectorAll('#puzzleContainer .cell, [id*="puzzle"] .cell, .board-back ~ div[class*="cell"]'));
-    }
+(function() {
+    let paperEl = document.querySelector('.pz-l-paper');
+    let textEls = Array.from(document.querySelectorAll('.pz-l-text-given text'));
 
-    // 2. 提取坐标与数值
-    const data = cells.map(c => {
-        const span = c.querySelector('span');
-        let val = span ? parseInt(span.textContent.trim(), 10) : NaN;
-        if (isNaN(val)) {
-            const m = c.className.match(/cell(\d+)/);
-            if (m) val = parseInt(m[1], 10);
-        }
-        return {
-            top: parseInt(c.style.top, 10),
-            left: parseInt(c.style.left, 10),
-            val: val
-        };
-    }).filter(d => !isNaN(d.val) && !isNaN(d.top) && !isNaN(d.left));
-
-    if (data.length === 0) {
-        console.error('未找到任何格子，请检查页面是否已加载完毕。');
+    if (!paperEl || !textEls.length) {
+        console.error("未找到数邻 SVG 图层！");
         return;
     }
 
-    // 3. 根据 top / left 的最小正差值，动态计算每格宽高
-    const uniqSort = arr => [...new Set(arr)].sort((a, b) => a - b);
-    const tops = uniqSort(data.map(d => d.top));
-    const lefts = uniqSort(data.map(d => d.left));
+    let items = textEls.map(t => ({
+        x: parseFloat(t.getAttribute('x')),
+        y: parseFloat(t.getAttribute('y')),
+        num: parseInt(t.textContent.trim(), 10)
+    })).filter(it => !isNaN(it.x) && !isNaN(it.y) && !isNaN(it.num));
 
-    let cellH = 0, cellW = 0;
-    for (let i = 1; i < tops.length; i++) {
-        const diff = tops[i] - tops[i-1];
-        if (diff > 0) { cellH = diff; break; }
-    }
-    for (let i = 1; i < lefts.length; i++) {
-        const diff = lefts[i] - lefts[i-1];
-        if (diff > 0) { cellW = diff; break; }
-    }
-    if (!cellH || !cellW) {
-        const inner = cells[0].querySelector('div');
-        if (inner) {
-            if (!cellH) cellH = parseInt(inner.style.height, 10) || 22;
-            if (!cellW) cellW = parseInt(inner.style.width, 10) || 22;
+    function calcStep(coords) {
+        let sorted = Array.from(new Set(coords.map(v => Math.round(v * 10) / 10))).sort((a, b) => a - b);
+        let diffs = [];
+        for (let i = 1; i < sorted.length; i++) {
+            if (sorted[i] - sorted[i - 1] > 5) diffs.push(sorted[i] - sorted[i - 1]);
         }
-        if (!cellH) cellH = 22;
-        if (!cellW) cellW = 22;
+        return diffs.length ? Math.min(...diffs) : 0;
     }
 
-    // 4. 计算行列数并填装二维数组
-    const rows = Math.round(Math.max(...data.map(d => d.top)) / cellH) + 1;
-    const cols = Math.round(Math.max(...data.map(d => d.left)) / cellW) + 1;
+    let step = calcStep(items.map(it => it.x)) || calcStep(items.map(it => it.y));
+    let bbox = paperEl.getBBox();
+    let width = Math.round(bbox.width / step);
+    let height = Math.round(bbox.height / step);
+    let originX = bbox.x + (bbox.width - width * step) / 2;
+    let originY = bbox.y + (bbox.height - height * step) / 2;
 
-    const grid = Array.from({length: rows}, () => Array(cols).fill(0));
-    data.forEach(d => {
-        const r = Math.round(d.top / cellH);
-        const c = Math.round(d.left / cellW);
-        if (r >= 0 && r < rows && c >= 0 && c < cols) grid[r][c] = d.val;
+    let grid = Array.from({length: height}, () => Array(width).fill(0));
+    items.forEach(({x, y, num}) => {
+        let c = Math.floor((x - originX) / step);
+        let r = Math.floor((y - originY) / step);
+        if (r >= 0 && r < height && c >= 0 && c < width) grid[r][c] = num;
     });
 
-    // 5. 拼成目标字符串（前面所有行放第三行，最后一行放第四行）
-    let gridStr;
-    const rowStrs = grid.map(row => '[' + row.join(',') + ']');
-    if (rowStrs.length <= 1) {
-        gridStr = rowStrs.join(',');
-    } else {
-        gridStr = rowStrs.slice(0, -1).join(',') + ',\n' + rowStrs[rowStrs.length - 1];
-    }
-    const output = `width=${cols}\nheight=${rows}\ngrid=[${gridStr}]`;
-
-    copy(output)
-    console.log("已复制 Python 格式数据到系统剪贴板！");
+    let pyCode = `width = ${width}\nheight = ${height}\ngrid = ${JSON.stringify(grid)}`;
+    copy(pyCode);
+    console.log(`%c✔ 新版数邻提取成功！尺寸: 宽 ${width} x 高 ${height}`, "color: green; font-weight: bold;");
 })();

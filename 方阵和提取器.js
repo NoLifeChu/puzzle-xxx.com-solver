@@ -1,26 +1,23 @@
 (function() {
-    // 1. 抓取行目标（右侧数字），按垂直高度 top 从上到下排序
-    let rowEls = Array.from(document.querySelectorAll('.side-counter.task, .side-counter'));
-    rowEls.sort((a, b) => a.offsetTop - b.offsetTop);
-    let rowTargets = rowEls.map(el => {
-        let span = el.querySelector('.sc1') || el.querySelector('.sc2') || el;
-        return parseInt(span.innerText.trim());
-    }).filter(n => !isNaN(n));
+    let colEls = Array.from(document.querySelectorAll('.pz-l-dock-top text.pz-t-kk-clue'));
+    let rowEls = Array.from(document.querySelectorAll('.pz-l-dock-side text.pz-t-kk-clue'));
 
-    // 2. 抓取列目标（底部数字），按水平位置 left 从左到右排序
-    let colEls = Array.from(document.querySelectorAll('.bottom-counter.task, .bottom-counter, .top-counters .task'));
-    colEls.sort((a, b) => a.offsetLeft - b.offsetLeft);
-    let colTargets = colEls.map(el => {
-        let span = el.querySelector('.sc1') || el.querySelector('.sc2') || el;
-        return parseInt(span.innerText.trim());
-    }).filter(n => !isNaN(n));
+    if (!colEls.length || !rowEls.length) {
+        console.error("未找到方阵和 .pz-t-kk-clue 元素！");
+        return;
+    }
 
-    console.log("行目标 (Rows):", rowTargets);
-    console.log("列目标 (Cols):", colTargets);
+    colEls.sort((a, b) => parseFloat(a.getAttribute('x')) - parseFloat(b.getAttribute('x')));
+    rowEls.sort((a, b) => parseFloat(a.getAttribute('y')) - parseFloat(b.getAttribute('y')));
 
-    // 3. 自动生成 Python 变量并直接复制到系统剪贴板
-    let pyCode = `row_task = ${JSON.stringify(rowTargets)}\ncol_task = ${JSON.stringify(colTargets)}`;
+    let col_task = colEls.map(el => parseInt(el.textContent.trim(), 10));
+    let row_task = rowEls.map(el => parseInt(el.textContent.trim(), 10));
+
+    let pyCode = `row_task = ${JSON.stringify(row_task)}\n` +
+                 `col_task = ${JSON.stringify(col_task)}`;
+
     copy(pyCode);
-
-    console.log(`%c✔ 提取成功！(${rowTargets.length}x${colTargets.length}) 已复制到剪贴板！`, "color: green; font-size: 14px; font-weight: bold;");
+    console.log(`%c✔ 新版方阵和提取成功！尺寸: ${col_task.length}x${row_task.length}`, "color: green; font-weight: bold;");
+    console.log("row_task:", row_task);
+    console.log("col_task:", col_task);
 })();
